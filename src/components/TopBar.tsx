@@ -1,7 +1,8 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Binary,
   BookOpen,
+  Clock,
   Download,
   FilePlus2,
   FolderOpen,
@@ -11,6 +12,7 @@ import {
   Save,
 } from 'lucide-react';
 import { DIGITAL_SAMPLES } from '../core/samples';
+import { formatSimTime, parseSimTimeInput, SIM_TIME_PRESETS } from '../core/simConfig';
 import { APP_VERSION } from '../core/version';
 import { CloudSyncToolbarControls, CloudSyncToolbarProps, HubBackButton } from './CloudSyncUi';
 
@@ -19,6 +21,8 @@ interface TopBarProps {
   onRenameProject: (name: string) => void;
   isSimulating: boolean;
   onRunSim: () => void;
+  maxSimTime: number;
+  onChangeMaxSimTime: (ns: number) => void;
   onSelectSample: (sampleId: string) => void;
   onNewProject: () => void;
   onSaveProjectFile: () => void;
@@ -34,6 +38,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   onRenameProject,
   isSimulating,
   onRunSim,
+  maxSimTime,
+  onChangeMaxSimTime,
   onSelectSample,
   onNewProject,
   onSaveProjectFile,
@@ -44,6 +50,18 @@ export const TopBar: React.FC<TopBarProps> = ({
   cloudSync,
 }) => {
   const openFileRef = useRef<HTMLInputElement>(null);
+  const [editingCustomTime, setEditingCustomTime] = useState(false);
+  const [customTimeText, setCustomTimeText] = useState('');
+
+  const isPresetTime = SIM_TIME_PRESETS.some((p) => p.ns === maxSimTime);
+
+  const commitCustomTime = () => {
+    const parsed = parseSimTimeInput(customTimeText);
+    setEditingCustomTime(false);
+    if (parsed !== null && parsed !== maxSimTime) {
+      onChangeMaxSimTime(parsed);
+    }
+  };
 
   return (
     <header className="topbar">
@@ -78,6 +96,65 @@ export const TopBar: React.FC<TopBarProps> = ({
             {isSimulating ? <Loader2 size={14} className="cloud-spin" /> : <Play size={14} />}
             <span>{isSimulating ? '実行中...' : '実行'}</span>
           </button>
+
+          {editingCustomTime ? (
+            <label
+              className="select-pill sim-time-custom-pill"
+              data-tooltip="上限時間を入力 (例: 20us, 200us, 1ms, 5000ns) して Enter"
+            >
+              <Clock size={13} />
+              <input
+                type="text"
+                className="sim-time-custom-input"
+                value={customTimeText}
+                autoFocus
+                placeholder="例: 100us"
+                aria-label="カスタムシミュレーション上限時間"
+                onChange={(e) => setCustomTimeText(e.target.value)}
+                onBlur={commitCustomTime}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitCustomTime();
+                  } else if (e.key === 'Escape') {
+                    setEditingCustomTime(false);
+                  }
+                }}
+              />
+            </label>
+          ) : (
+            <label
+              className="select-pill"
+              data-tooltip="シミュレーション時間上限 (長いテストベンチは 100µs〜1ms へ拡張)"
+            >
+              <Clock size={13} />
+              <select
+                value={String(maxSimTime)}
+                aria-label="シミュレーション時間上限"
+                onChange={(e) => {
+                  if (e.target.value === '__custom__') {
+                    setCustomTimeText(formatSimTime(maxSimTime).replace(/\s+/g, ''));
+                    setEditingCustomTime(true);
+                    return;
+                  }
+                  const ns = Number(e.target.value);
+                  if (Number.isFinite(ns) && ns > 0) {
+                    onChangeMaxSimTime(ns);
+                  }
+                }}
+              >
+                {!isPresetTime && (
+                  <option value={String(maxSimTime)}>{formatSimTime(maxSimTime)}</option>
+                )}
+                {SIM_TIME_PRESETS.map((p) => (
+                  <option key={p.ns} value={String(p.ns)}>
+                    {p.label}
+                  </option>
+                ))}
+                <option value="__custom__">カスタム...</option>
+              </select>
+            </label>
+          )}
 
           <label className="select-pill" data-tooltip="組み込みマルチファイルサンプルを読み込み">
             <BookOpen size={13} />

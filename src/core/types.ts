@@ -1,6 +1,7 @@
 export type InputMode = 'auto' | 'trackpad' | 'mouse';
 export type VisualizerView = 'hierarchy' | 'process' | 'fsm';
 export type WaveformRadix = 'hex' | 'bin' | 'dec' | 'signed';
+export type SignalRadixSetting = 'inherit' | WaveformRadix;
 
 export interface Point {
   x: number;
@@ -17,6 +18,7 @@ export interface DigitalProjectSettings {
   inputMode: InputMode;
   maxSimTime: number;
   radix: WaveformRadix;
+  signalRadix?: Record<string, WaveformRadix>;
 }
 
 export interface DigitalProject {

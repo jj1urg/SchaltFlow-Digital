@@ -15,15 +15,18 @@ import {
 } from './core/projectLifecycle';
 import { createProjectFromSample } from './core/samples';
 import { createSimEngineClient, SimEngineClient } from './core/simClient';
+import { formatSimTime } from './core/simConfig';
 import { exportVcd, sampleAtTime } from './core/simulator';
 import type {
   DigitalProject,
   HdlSourceFile,
   InputMode,
+  SignalRadixSetting,
   SimResult,
   VisualizerView,
   WaveformRadix,
 } from './core/types';
+import { setSignalRadixOverride } from './core/waveformAnalog';
 import { APP_VERSION } from './core/version';
 import { useCloudSync } from './store/useCloudSync';
 
@@ -48,6 +51,7 @@ function loadInitialProject(): DigitalProject {
             inputMode: savedInput || parsed.settings?.inputMode || 'auto',
             maxSimTime: parsed.settings?.maxSimTime || 2000,
             radix: parsed.settings?.radix || 'hex',
+            signalRadix: parsed.settings?.signalRadix,
           },
         };
       }
@@ -179,7 +183,7 @@ export const App: React.FC = () => {
 
           if (!silentToast) {
             notify(
-              `シミュレーション完了 (${res.trace.endTime}${res.trace.timescale}, ${res.stats.eventsProcessed} events, ${res.stats.elapsedMs.toFixed(1)}ms)`,
+              `シミュレーション完了 (${formatSimTime(res.trace.endTime)}, ${res.stats.eventsProcessed.toLocaleString()} events, ${res.stats.elapsedMs.toFixed(1)}ms)`,
             );
           }
         } else if (!silentToast) {
@@ -519,6 +523,16 @@ export const App: React.FC = () => {
       onChangeRadix={(radix: WaveformRadix) =>
         setProject((p) => ({ ...p, settings: { ...p.settings, radix } }))
       }
+      signalRadixOverrides={project.settings.signalRadix ?? {}}
+      onChangeSignalRadix={(path: string, setting: SignalRadixSetting) =>
+        setProject((p) => ({
+          ...p,
+          settings: {
+            ...p.settings,
+            signalRadix: setSignalRadixOverride(p.settings.signalRadix, path, setting),
+          },
+        }))
+      }
       onExportVcd={handleExportVcd}
       height={isCompact ? 9999 : dockHeight}
       onResizeHeight={setDockHeight}
@@ -535,6 +549,15 @@ export const App: React.FC = () => {
         }}
         isSimulating={isSimulating}
         onRunSim={() => void runSimForProject(project)}
+        maxSimTime={project.settings.maxSimTime || 2000}
+        onChangeMaxSimTime={(maxSimTime) => {
+          const nextProj: DigitalProject = {
+            ...project,
+            settings: { ...project.settings, maxSimTime },
+          };
+          setProject(nextProj);
+          void runSimForProject(nextProj);
+        }}
         onSelectSample={handleSelectSample}
         onNewProject={handleRequestNewProject}
         onSaveProjectFile={handleSaveProjectFile}

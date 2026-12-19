@@ -3,6 +3,23 @@
 All notable changes to **SchaltFlow Digital** are documented in this file.
 Versioning follows `vX.Y-rZ.W` (see [`docs/versioning.md`](./docs/versioning.md)).
 
+## [v0.2-r0.0] - 2026-12-20
+
+### Added
+
+- **Multi-Bit Analog Waveform Display** (`src/core/waveformAnalog.ts`, `src/components/WaveformDock.tsx`, `src/styles.css`, `tests/waveform_analog.test.ts`):
+  - Added per-signal display modes for multi-bit signals (`BUS` / `STEP` sample-and-hold analog / `LINE` linear-interpolated analog) plus a one-click toolbar toggle for all multi-bit signals.
+  - Supports arbitrary-width unsigned and two's-complement signed `BigInt` decoding, auto-scaled `min`/`max` bounds pinned to expanded `68px` signal rows, dashed zero-baseline for bipolar waveforms, isolated `X`/`Z` spans, vertical scroll sync, and interpolated live cursor dots.
+- **Per-Signal Radix Override & Right-Click Context Menu** (`src/core/types.ts`, `src/core/waveformAnalog.ts`, `src/components/WaveformDock.tsx`, `src/App.tsx`):
+  - Added right-click (and touch long-press) context menu on waveform signal rows to choose between inheriting the global radix (`一括設定に従う`) or forcing `HEX` / `BIN` / `DEC` / `SIGNED` per signal (persisted in `project.settings.signalRadix`), alongside waveform display mode options.
+- **Simulation Duration Config & High-Density Waveform Performance** (`src/core/simConfig.ts`, `src/core/simulator.ts`, `src/core/waveformAnalog.ts`, `src/components/TopBar.tsx`, `src/components/WaveformDock.tsx`, `tests/sim_duration_perf.test.ts`):
+  - Added simulation duration selector in `TopBar` (`2 µs` / `10 µs` / `50 µs` / `100 µs` / `500 µs` / `1 ms` + custom unit input) and automatic `maxEvents` scaling (`80,000` to `5,000,000`) for long DSP testbenches such as `tb_cic_decimator.sv`.
+  - Added viewport-culled sub-pixel digital/bus dense-band aggregation, peak-preserving analog min/max decimation, `ns`/`µs`/`ms` time formatting, and `64×` max time zoom.
+
+### Fixed
+
+- Fixed waveform `ResizeObserver` lifecycle (`hasTrace` dependency + `el.clientWidth` measurement) so initial waveforms span the full width of the dock with `endTime` at the right edge and non-constant signals never clip mid-viewport.
+
 ## [v0.1-r0.2] - 2026-12-20
 
 ### Added

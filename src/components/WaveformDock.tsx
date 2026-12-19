@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AudioWaveform,
+  Check,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -12,9 +14,20 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { formatBitsWithEnum } from '../core/logic4';
+import { formatSimTime } from '../core/simConfig';
 import { sampleSignalAtTime } from '../core/simulator';
-import type { SimTrace, WaveformRadix } from '../core/types';
+import type { SignalRadixSetting, SimTrace, WaveformRadix } from '../core/types';
+import {
+  buildAnalogTrace,
+  computeWaveformViewport,
+  cycleWaveformDisplayMode,
+  decimateDigitalSegments,
+  formatAnalogBound,
+  formatSignalWaveformValue,
+  resolveSignalAnalogSigned,
+  sampleAnalogValueAtTime,
+  type WaveformDisplayMode,
+} from '../core/waveformAnalog';
 
 interface WaveformDockProps {
   trace: SimTrace | null;
@@ -26,13 +39,48 @@ interface WaveformDockProps {
   onToggleWatchSignal: (path: string) => void;
   radix: WaveformRadix;
   onChangeRadix: (radix: WaveformRadix) => void;
+  signalRadixOverrides: Record<string, WaveformRadix>;
+  onChangeSignalRadix: (path: string, setting: SignalRadixSetting) => void;
   onExportVcd: () => void;
   height: number;
   onResizeHeight: (h: number) => void;
 }
 
 const ROW_H = 30;
+const ANALOG_ROW_H = 68;
 const AXIS_H = 24;
+
+function modeShortLabel(mode: WaveformDisplayMode): string {
+  if (mode === 'analog-step') return 'STEP';
+  if (mode === 'analog-linear') return 'LINE';
+  return 'BUS';
+}
+
+function modeTooltip(mode: WaveformDisplayMode): string {
+  if (mode === 'analog-step') return 'アナログ(ステップ)表示中 — クリックで線形補間へ切替';
+  if (mode === 'analog-linear') return 'アナログ(線形)表示中 — クリックでバス表示へ戻す';
+  return 'バス表示中 — クリックでアナログ(ステップ)表示へ切替';
+}
+
+function radixBadgeLabel(radix: WaveformRadix): string {
+  if (radix === 'signed') return 'SGN';
+  return radix.toUpperCase();
+}
+
+const RADIX_MENU_OPTIONS: readonly { value: WaveformRadix; label: string }[] = [
+  { value: 'hex', label: 'HEX（16進）' },
+  { value: 'bin', label: 'BIN（2進）' },
+  { value: 'dec', label: 'DEC（符号なし10進）' },
+  { value: 'signed', label: 'SIGNED（符号付き10進）' },
+];
+
+interface SignalContextMenuState {
+  path: string;
+  shortPath: string;
+  width: number;
+  x: number;
+  y: number;
+}
 
 function bitStrokeColor(bits: string): string {
   if (bits.includes('X')) return '#f87171';
@@ -52,6 +100,8 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
   onToggleWatchSignal,
   radix,
   onChangeRadix,
+  signalRadixOverrides,
+  onChangeSignalRadix,
   onExportVcd,
   height,
   onResizeHeight,
@@ -59,26 +109,97 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
   const [tab, setTab] = useState<'wave' | 'console'>('wave');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [timeZoom, setTimeZoom] = useState(1);
+  const [signalModes, setSignalModes] = useState<Record<string, WaveformDisplayMode>>({});
+  const [signalMenu, setSignalMenu] = useState<SignalContextMenuState | null>(null);
+  const waveNamesRef = useRef<HTMLDivElement>(null);
   const waveAreaRef = useRef<HTMLDivElement>(null);
+  const signalMenuRef = useRef<HTMLDivElement>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const [svgSize, setSvgSize] = useState({ width: 640, height: 180 });
+  const [scrollLeft, setScrollLeft] = useState(0);
   const scrubbingRef = useRef(false);
+  const syncingScrollRef = useRef(false);
 
-  // Measure wave canvas 1:1 pixel dimensions with ResizeObserver (prevents SVG text stretching!)
+  // Close signal context menu on outside click/tap or Escape
+  useEffect(() => {
+    if (!signalMenu) return;
+    const onPointerOutside = (e: MouseEvent | TouchEvent) => {
+      const target = e.target as Node | null;
+      if (signalMenuRef.current && target && signalMenuRef.current.contains(target)) return;
+      setSignalMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSignalMenu(null);
+    };
+    window.addEventListener('mousedown', onPointerOutside);
+    window.addEventListener('touchstart', onPointerOutside, { passive: true });
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerOutside);
+      window.removeEventListener('touchstart', onPointerOutside);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [signalMenu]);
+
+  const openSignalMenuAt = (
+    sig: { path: string; width: number },
+    shortPath: string,
+    clientX: number,
+    clientY: number,
+  ) => {
+    const estW = 224;
+    const estH = sig.width > 1 ? 300 : 195;
+    const x = Math.max(8, Math.min(clientX, window.innerWidth - estW - 8));
+    const y = Math.max(8, Math.min(clientY, window.innerHeight - estH - 8));
+    setSignalMenu({ path: sig.path, shortPath, width: sig.width, x, y });
+  };
+
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+  };
+
+  const hasTrace = Boolean(trace);
+
+  // Reset zoom/scroll whenever a new simulation trace arrives so [0..endTime] fits full width
+  useEffect(() => {
+    setTimeZoom(1);
+    setScrollLeft(0);
+    if (waveAreaRef.current) {
+      waveAreaRef.current.scrollLeft = 0;
+    }
+  }, [trace]);
+
+  // Measure wave canvas 1:1 pixel dimensions with ResizeObserver (prevents SVG text stretching
+  // and re-attaches cleanly once `trace` mounts the wave canvas element!)
   useEffect(() => {
     const el = waveAreaRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
+    if (!el) return;
     const update = () => {
       const rect = el.getBoundingClientRect();
+      const measuredW = el.clientWidth > 0 ? el.clientWidth : Math.floor(rect.width);
+      const measuredH = el.clientHeight > 0 ? el.clientHeight : Math.floor(rect.height);
+      if (measuredW <= 0) return;
       setSvgSize({
-        width: Math.max(240, Math.floor(rect.width)),
-        height: Math.max(100, Math.floor(rect.height)),
+        width: Math.max(240, measuredW),
+        height: Math.max(100, measuredH),
       });
     };
     update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [tab]);
+    const rafId = window.requestAnimationFrame(update);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', update);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [tab, hasTrace]);
 
   const displayedSignals = useMemo(() => {
     if (!trace) return [];
@@ -91,13 +212,107 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
   }, [trace, watchedSignals]);
 
   const endTime = Math.max(1, trace?.endTime ?? 100);
-  const plotWidth = Math.max(svgSize.width, Math.round(svgSize.width * timeZoom));
-  const totalHeight = Math.max(svgSize.height, AXIS_H + displayedSignals.length * ROW_H + 10);
+  const { plotWidth, viewMinX, viewMaxX } = computeWaveformViewport({
+    containerWidth: svgSize.width,
+    containerHeight: svgSize.height,
+    timeZoom,
+    scrollLeft,
+  });
 
   const timeToX = (t: number) => (t / endTime) * (plotWidth - 20) + 10;
   const xToTime = (x: number) => {
     const raw = ((x - 10) / Math.max(1, plotWidth - 20)) * endTime;
     return Math.max(0, Math.min(endTime, Math.round(raw)));
+  };
+
+  const getSignalMode = (path: string, width: number): WaveformDisplayMode => {
+    if (width <= 1) return 'bus';
+    return signalModes[path] ?? 'bus';
+  };
+
+  const handleCycleSignalMode = (path: string) => {
+    setSignalModes((prev) => ({
+      ...prev,
+      [path]: cycleWaveformDisplayMode(prev[path] ?? 'bus'),
+    }));
+  };
+
+  const multiBitDisplayed = useMemo(
+    () => displayedSignals.filter((s) => s.width > 1),
+    [displayedSignals],
+  );
+  const anyMultiBitAnalog = multiBitDisplayed.some((s) => (signalModes[s.path] ?? 'bus') !== 'bus');
+
+  const handleToggleAllAnalog = () => {
+    const nextMode: WaveformDisplayMode = anyMultiBitAnalog ? 'bus' : 'analog-step';
+    setSignalModes((prev) => {
+      const next = { ...prev };
+      for (const sig of multiBitDisplayed) {
+        next[sig.path] = nextMode;
+      }
+      return next;
+    });
+  };
+
+  const rowLayouts = useMemo(() => {
+    let cursorY = AXIS_H;
+    return displayedSignals.map((sig) => {
+      const mode: WaveformDisplayMode = sig.width > 1 ? (signalModes[sig.path] ?? 'bus') : 'bus';
+      const overrideRadix: SignalRadixSetting = signalRadixOverrides[sig.path] ?? 'inherit';
+      const rowHeight = mode === 'bus' ? ROW_H : ANALOG_ROW_H;
+      const topY = cursorY;
+      cursorY += rowHeight;
+      const useSigned = resolveSignalAnalogSigned(overrideRadix, radix, sig.signed);
+      const analog =
+        mode !== 'bus' && trace
+          ? buildAnalogTrace({
+              changes: trace.changes[sig.path] ?? [],
+              endTime,
+              signed: useSigned,
+              mode,
+              timeToX: (t: number) => (t / endTime) * (plotWidth - 20) + 10,
+              topY,
+              rowHeight,
+              plotWidth,
+              viewMinX,
+              viewMaxX,
+            })
+          : null;
+      return { sig, mode, overrideRadix, topY, rowHeight, useSigned, analog };
+    });
+  }, [
+    displayedSignals,
+    signalModes,
+    signalRadixOverrides,
+    radix,
+    trace,
+    endTime,
+    plotWidth,
+    viewMinX,
+    viewMaxX,
+  ]);
+
+  const totalHeight = Math.max(
+    svgSize.height,
+    (rowLayouts.length > 0
+      ? rowLayouts[rowLayouts.length - 1].topY + rowLayouts[rowLayouts.length - 1].rowHeight
+      : AXIS_H) + 10,
+  );
+
+  const syncVerticalScroll = (source: 'names' | 'canvas') => {
+    if (syncingScrollRef.current) return;
+    const namesEl = waveNamesRef.current;
+    const canvasEl = waveAreaRef.current;
+    if (!namesEl || !canvasEl) return;
+    syncingScrollRef.current = true;
+    if (source === 'names') {
+      canvasEl.scrollTop = namesEl.scrollTop;
+    } else {
+      namesEl.scrollTop = canvasEl.scrollTop;
+    }
+    requestAnimationFrame(() => {
+      syncingScrollRef.current = false;
+    });
   };
 
   const stepEvent = (dir: -1 | 1) => {
@@ -149,18 +364,24 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
     window.addEventListener('pointerup', onUp);
   };
 
-  // Axis ticks
+  // Axis ticks (culled to visible horizontal viewport so high zoom stays lightweight)
   const ticks = useMemo(() => {
-    const targetCount = Math.max(4, Math.min(18, Math.floor(plotWidth / 85)));
+    const targetCount = Math.max(4, Math.min(180, Math.floor(plotWidth / 90)));
     const rawStep = endTime / targetCount;
     const mag = 10 ** Math.floor(Math.log10(Math.max(1, rawStep)));
     const nice = [1, 2, 5, 10].find((m) => m * mag >= rawStep) ?? 10;
     const step = Math.max(1, nice * mag);
     const out: number[] = [];
-    for (let t = 0; t <= endTime; t += step) out.push(t);
-    if (out[out.length - 1] !== endTime) out.push(endTime);
+    for (let t = 0; t <= endTime; t += step) {
+      const x = (t / endTime) * (plotWidth - 20) + 10;
+      if (x >= viewMinX - 80 && x <= viewMaxX + 80) out.push(t);
+    }
+    if (out[out.length - 1] !== endTime) {
+      const endX = plotWidth - 10;
+      if (endX >= viewMinX - 80 && endX <= viewMaxX + 80) out.push(endTime);
+    }
     return out;
-  }, [endTime, plotWidth]);
+  }, [endTime, plotWidth, viewMinX, viewMaxX]);
 
   return (
     <section className="waveform-dock" style={{ height }} aria-label="波形タイムトラベルビューア">
@@ -236,7 +457,7 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
           </button>
 
           <span className="dock-time-readout">
-            t = <strong>{currentTime}</strong> / {trace?.endTime ?? 0} {trace?.timescale ?? 'ns'}
+            t = <strong>{formatSimTime(currentTime)}</strong> / {formatSimTime(trace?.endTime ?? 0)}
           </span>
         </div>
 
@@ -256,8 +477,23 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
           </label>
           <button
             type="button"
+            className={`icon-btn compact ${anyMultiBitAnalog ? 'active-blue' : ''}`}
+            onClick={handleToggleAllAnalog}
+            disabled={!trace || multiBitDisplayed.length === 0}
+            data-tooltip={
+              anyMultiBitAnalog
+                ? 'すべてのマルチビット信号をバス表示へ戻す'
+                : 'すべてのマルチビット信号をアナログ波形で表示'
+            }
+            data-tooltip-align="right"
+            aria-label="マルチビット信号のアナログ波形切替"
+          >
+            <AudioWaveform size={13} />
+          </button>
+          <button
+            type="button"
             className="icon-btn compact"
-            onClick={() => setTimeZoom((z) => Math.max(1, Number((z / 1.4).toFixed(2))))}
+            onClick={() => setTimeZoom((z) => Math.max(1, Number((z / 1.5).toFixed(2))))}
             disabled={timeZoom <= 1}
             data-tooltip="時間軸を縮小"
             data-tooltip-align="right"
@@ -268,8 +504,9 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
           <button
             type="button"
             className="icon-btn compact"
-            onClick={() => setTimeZoom((z) => Math.min(8, Number((z * 1.4).toFixed(2))))}
-            data-tooltip="時間軸を拡大"
+            onClick={() => setTimeZoom((z) => Math.min(64, Number((z * 1.5).toFixed(2))))}
+            disabled={timeZoom >= 64}
+            data-tooltip="時間軸を拡大 (最大 64×)"
             data-tooltip-align="right"
             aria-label="時間軸を拡大"
           >
@@ -342,22 +579,104 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
       ) : (
         <div className="wave-split">
           {/* Left Signal Labels + Live Value at Current Cursor */}
-          <div className="wave-names-col">
-            <div className="wave-names-head">信号 ({displayedSignals.length})</div>
-            {displayedSignals.map((sig) => {
+          <div
+            className="wave-names-col"
+            ref={waveNamesRef}
+            onScroll={() => syncVerticalScroll('names')}
+          >
+            <div className="wave-names-head">
+              信号 ({displayedSignals.length}) · 右クリックで個別基数
+            </div>
+            {rowLayouts.map(({ sig, mode, overrideRadix, rowHeight, analog }) => {
               const sampled = sampleSignalAtTime(trace.changes[sig.path], currentTime, sig.width);
-              const valStr = formatBitsWithEnum(sampled.value, radix, sig.enumLabels, sig.signed);
+              const valStr = formatSignalWaveformValue({
+                bits: sampled.value,
+                globalRadix: radix,
+                overrideRadix,
+                enumLabels: sig.enumLabels,
+                sigSigned: sig.signed,
+              });
               const shortPath = sig.path.replace(`${trace.topModule}.`, '');
+              const isAnalog = mode !== 'bus';
+              const hasRadixOverride = overrideRadix !== 'inherit';
               return (
                 <div
                   key={sig.path}
-                  className={`wave-name-row ${sampled.changedAtT ? 'hot' : ''}`}
-                  title={`${sig.path} [${sig.width}bit] = ${sampled.value}`}
+                  className={`wave-name-row ${sampled.changedAtT ? 'hot' : ''} ${isAnalog ? 'analog-row' : ''}`}
+                  style={{ height: rowHeight }}
+                  title={`${sig.path} [${sig.width}bit] = ${sampled.value} (右クリックで基数・表示を個別設定)`}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    openSignalMenuAt(sig, shortPath, e.clientX, e.clientY);
+                  }}
+                  onTouchStart={(e) => {
+                    if (e.touches.length !== 1) {
+                      cancelLongPress();
+                      return;
+                    }
+                    const touch = e.touches[0];
+                    longPressOriginRef.current = { x: touch.clientX, y: touch.clientY };
+                    longPressTimerRef.current = window.setTimeout(() => {
+                      openSignalMenuAt(sig, shortPath, touch.clientX, touch.clientY);
+                      longPressTimerRef.current = null;
+                    }, 450);
+                  }}
+                  onTouchMove={(e) => {
+                    const origin = longPressOriginRef.current;
+                    if (!origin || e.touches.length !== 1) return;
+                    const t = e.touches[0];
+                    if (Math.hypot(t.clientX - origin.x, t.clientY - origin.y) > 8) {
+                      cancelLongPress();
+                    }
+                  }}
+                  onTouchEnd={cancelLongPress}
+                  onTouchCancel={cancelLongPress}
                 >
-                  <span className="wave-sig-name">{shortPath}</span>
-                  <span className="wave-sig-val" style={{ color: bitStrokeColor(sampled.value) }}>
-                    {valStr}
-                  </span>
+                  <div className="wave-name-main">
+                    <span className="wave-sig-name">{shortPath}</span>
+                    <div className="wave-name-right">
+                      {hasRadixOverride && (
+                        <button
+                          type="button"
+                          className="wave-radix-badge"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            openSignalMenuAt(sig, shortPath, rect.left, rect.bottom + 4);
+                          }}
+                          title={`個別基数: ${overrideRadix.toUpperCase()} — クリックで変更`}
+                        >
+                          {radixBadgeLabel(overrideRadix)}
+                        </button>
+                      )}
+                      {sig.width > 1 && (
+                        <button
+                          type="button"
+                          className={`wave-mode-btn ${mode}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCycleSignalMode(sig.path);
+                          }}
+                          title={modeTooltip(getSignalMode(sig.path, sig.width))}
+                          aria-label={`${shortPath} 表示モード切替 (${modeShortLabel(mode)})`}
+                        >
+                          {modeShortLabel(mode)}
+                        </button>
+                      )}
+                      <span
+                        className="wave-sig-val"
+                        style={{ color: bitStrokeColor(sampled.value) }}
+                      >
+                        {valStr}
+                      </span>
+                    </div>
+                  </div>
+                  {isAnalog && analog?.range.valid && (
+                    <div className="wave-analog-bounds">
+                      <span>max {formatAnalogBound(analog.range.max)}</span>
+                      <span>min {formatAnalogBound(analog.range.min)}</span>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -367,6 +686,10 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
           <div
             className="wave-canvas-col"
             ref={waveAreaRef}
+            onScroll={(e) => {
+              syncVerticalScroll('canvas');
+              setScrollLeft(e.currentTarget.scrollLeft);
+            }}
             onPointerDown={(e) => {
               scrubbingRef.current = true;
               e.currentTarget.setPointerCapture(e.pointerId);
@@ -390,6 +713,7 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
               <rect x={0} y={0} width={plotWidth} height={AXIS_H} fill="#0b1220" />
               {ticks.map((t) => {
                 const x = timeToX(t);
+                const nearRightEdge = x > plotWidth - 52;
                 return (
                   <g key={t}>
                     <line
@@ -401,121 +725,288 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
                       strokeWidth={1}
                     />
                     <text
-                      x={x + 3}
+                      x={nearRightEdge ? x - 4 : x + 3}
                       y={16}
+                      textAnchor={nearRightEdge ? 'end' : 'start'}
                       fill="#94a3b8"
                       fontSize={10}
                       fontFamily="ui-monospace, Menlo, monospace"
                     >
-                      {t}
+                      {endTime >= 1000 ? formatSimTime(t) : t}
                     </text>
                   </g>
                 );
               })}
 
               {/* Signal Waveforms */}
-              {displayedSignals.map((sig, rowIdx) => {
-                const topY = AXIS_H + rowIdx * ROW_H;
-                const yHi = topY + 6;
-                const yMid = topY + ROW_H / 2;
-                const yLo = topY + ROW_H - 6;
-                const list = trace.changes[sig.path] ?? [];
+              {rowLayouts.map(
+                ({ sig, mode, overrideRadix, topY, rowHeight, useSigned, analog }) => {
+                  const yHi = topY + 6;
+                  const yMid = topY + rowHeight / 2;
+                  const yLo = topY + rowHeight - 6;
+                  const list = trace.changes[sig.path] ?? [];
 
-                return (
-                  <g key={sig.path}>
-                    <line
-                      x1={0}
-                      y1={topY + ROW_H}
-                      x2={plotWidth}
-                      y2={topY + ROW_H}
-                      stroke="#162033"
-                      strokeWidth={1}
-                    />
-                    {list.map((seg, i) => {
-                      const t0 = seg.t;
-                      const t1 = i + 1 < list.length ? list[i + 1].t : endTime;
-                      const x0 = timeToX(t0);
-                      const x1 = Math.max(x0 + 1, timeToX(t1));
-                      const color = bitStrokeColor(seg.v);
+                  if (mode !== 'bus' && analog) {
+                    const strokeColor = mode === 'analog-linear' ? '#34d399' : '#38bdf8';
+                    const fillColor =
+                      mode === 'analog-linear'
+                        ? 'rgba(52, 211, 153, 0.14)'
+                        : 'rgba(56, 189, 248, 0.13)';
+                    const currentAnalogVal = analog.range.valid
+                      ? sampleAnalogValueAtTime(list, currentTime, useSigned, mode)
+                      : null;
+                    const cursorX = timeToX(currentTime);
+                    const cursorDotY =
+                      currentAnalogVal !== null ? analog.valueToY(currentAnalogVal) : null;
 
-                      if (sig.width === 1) {
-                        const y = seg.v === '1' ? yHi : seg.v === '0' ? yLo : yMid;
-                        const prev = i > 0 ? list[i - 1] : null;
-                        const prevY = prev
-                          ? prev.v === '1'
-                            ? yHi
-                            : prev.v === '0'
-                              ? yLo
-                              : yMid
-                          : y;
-                        return (
-                          <g key={i}>
-                            {prev && prevY !== y && (
+                    return (
+                      <g key={sig.path}>
+                        <rect
+                          x={0}
+                          y={topY}
+                          width={plotWidth}
+                          height={rowHeight}
+                          fill="rgba(15, 23, 42, 0.35)"
+                        />
+                        <line
+                          x1={0}
+                          y1={topY + rowHeight}
+                          x2={plotWidth}
+                          y2={topY + rowHeight}
+                          stroke="#162033"
+                          strokeWidth={1}
+                        />
+                        {/* Top / bottom subtle bounds guides */}
+                        <line
+                          x1={0}
+                          y1={analog.yHi}
+                          x2={plotWidth}
+                          y2={analog.yHi}
+                          stroke="#1e293b"
+                          strokeWidth={0.75}
+                          strokeDasharray="2 4"
+                        />
+                        <line
+                          x1={0}
+                          y1={analog.yLo}
+                          x2={plotWidth}
+                          y2={analog.yLo}
+                          stroke="#1e293b"
+                          strokeWidth={0.75}
+                          strokeDasharray="2 4"
+                        />
+                        {/* Zero baseline when bipolar */}
+                        {analog.zeroY !== null && (
+                          <line
+                            x1={0}
+                            y1={analog.zeroY}
+                            x2={plotWidth}
+                            y2={analog.zeroY}
+                            stroke="#475569"
+                            strokeWidth={1}
+                            strokeDasharray="4 3"
+                          />
+                        )}
+                        {/* Invalid X/Z spans */}
+                        {analog.invalidSpans.map((sp, idx) => {
+                          const isX = sp.kind === 'X';
+                          return (
+                            <g key={`inv-${idx}`}>
+                              <rect
+                                x={sp.x0}
+                                y={analog.yHi}
+                                width={Math.max(1, sp.x1 - sp.x0)}
+                                height={analog.yLo - analog.yHi}
+                                fill={
+                                  isX ? 'rgba(248, 113, 113, 0.16)' : 'rgba(192, 132, 252, 0.16)'
+                                }
+                                stroke={isX ? '#f87171' : '#c084fc'}
+                                strokeWidth={1}
+                                strokeDasharray="3 2"
+                              />
+                              {sp.x1 - sp.x0 >= 18 && (
+                                <text
+                                  x={(sp.x0 + sp.x1) / 2}
+                                  y={yMid + 3.5}
+                                  textAnchor="middle"
+                                  fill={isX ? '#fca5a5' : '#d8b4fe'}
+                                  fontSize={10}
+                                  fontFamily="ui-monospace, Menlo, monospace"
+                                >
+                                  {sp.kind}
+                                </text>
+                              )}
+                            </g>
+                          );
+                        })}
+                        {/* Valid analog waveform runs */}
+                        {analog.runs.map((run, idx) => (
+                          <g key={`run-${idx}`}>
+                            <path d={run.areaPath} fill={fillColor} stroke="none" />
+                            <path
+                              d={run.strokePath}
+                              fill="none"
+                              stroke={strokeColor}
+                              strokeWidth={1.8}
+                              strokeLinejoin="round"
+                              strokeLinecap="round"
+                            />
+                          </g>
+                        ))}
+                        {/* Live cursor dot */}
+                        {cursorDotY !== null && (
+                          <circle
+                            cx={cursorX}
+                            cy={cursorDotY}
+                            r={3.5}
+                            fill="#f59e0b"
+                            stroke="#0b1220"
+                            strokeWidth={1.5}
+                          />
+                        )}
+                      </g>
+                    );
+                  }
+
+                  const digitalItems = decimateDigitalSegments({
+                    changes: list,
+                    endTime,
+                    timeToX,
+                    viewMinX,
+                    viewMaxX,
+                  });
+
+                  return (
+                    <g key={sig.path}>
+                      <line
+                        x1={0}
+                        y1={topY + rowHeight}
+                        x2={plotWidth}
+                        y2={topY + rowHeight}
+                        stroke="#162033"
+                        strokeWidth={1}
+                      />
+                      {digitalItems.map((item, i) => {
+                        if (item.kind === 'dense') {
+                          const denseColor = item.hasX
+                            ? '#f87171'
+                            : item.hasZ
+                              ? '#c084fc'
+                              : '#38bdf8';
+                          return (
+                            <rect
+                              key={`d-${i}`}
+                              x={item.x0}
+                              y={yHi}
+                              width={Math.max(1.5, item.x1 - item.x0)}
+                              height={yLo - yHi}
+                              fill={
+                                item.hasX
+                                  ? 'rgba(248, 113, 113, 0.25)'
+                                  : item.hasZ
+                                    ? 'rgba(192, 132, 252, 0.24)'
+                                    : 'rgba(56, 189, 248, 0.24)'
+                              }
+                              stroke={denseColor}
+                              strokeWidth={0.9}
+                            />
+                          );
+                        }
+
+                        const { x0, x1, v, prevV } = item;
+                        const color = bitStrokeColor(v);
+
+                        if (sig.width === 1) {
+                          const y = v === '1' ? yHi : v === '0' ? yLo : yMid;
+                          const prevY = prevV
+                            ? prevV === '1'
+                              ? yHi
+                              : prevV === '0'
+                                ? yLo
+                                : yMid
+                            : y;
+                          return (
+                            <g key={i}>
+                              {prevV !== null && prevY !== y && (
+                                <line
+                                  x1={x0}
+                                  y1={prevY}
+                                  x2={x0}
+                                  y2={y}
+                                  stroke={color}
+                                  strokeWidth={1.6}
+                                />
+                              )}
+                              {v === '1' && (
+                                <rect
+                                  x={x0}
+                                  y={yHi}
+                                  width={x1 - x0}
+                                  height={yLo - yHi}
+                                  fill="rgba(56, 189, 248, 0.08)"
+                                />
+                              )}
                               <line
                                 x1={x0}
-                                y1={prevY}
-                                x2={x0}
+                                y1={y}
+                                x2={x1}
                                 y2={y}
                                 stroke={color}
-                                strokeWidth={1.6}
+                                strokeWidth={1.8}
                               />
+                            </g>
+                          );
+                        }
+
+                        // Multi-bit bus hexagon segment
+                        const bevel = Math.min(4, (x1 - x0) / 3);
+                        const pts = `${x0},${yMid} ${x0 + bevel},${yHi} ${x1 - bevel},${yHi} ${x1},${yMid} ${x1 - bevel},${yLo} ${x0 + bevel},${yLo}`;
+                        const label = formatSignalWaveformValue({
+                          bits: v,
+                          globalRadix: radix,
+                          overrideRadix,
+                          enumLabels: sig.enumLabels,
+                          sigSigned: sig.signed,
+                        });
+                        const segW = x1 - x0;
+                        const showLabel = segW >= 24;
+                        const maxChars = Math.max(1, Math.floor((segW - 10) / 6.5));
+                        const clipped =
+                          label.length > maxChars
+                            ? `${label.slice(0, Math.max(1, maxChars - 1))}…`
+                            : label;
+
+                        return (
+                          <g key={i}>
+                            <polygon
+                              points={pts}
+                              fill={
+                                v.includes('X')
+                                  ? 'rgba(248, 113, 113, 0.16)'
+                                  : 'rgba(56, 189, 248, 0.11)'
+                              }
+                              stroke={color}
+                              strokeWidth={1.3}
+                            />
+                            {showLabel && (
+                              <text
+                                x={(x0 + x1) / 2}
+                                y={yMid + 3.5}
+                                textAnchor="middle"
+                                fill="#e2e8f0"
+                                fontSize={10}
+                                fontFamily="ui-monospace, Menlo, monospace"
+                              >
+                                {clipped}
+                              </text>
                             )}
-                            {seg.v === '1' && (
-                              <rect
-                                x={x0}
-                                y={yHi}
-                                width={x1 - x0}
-                                height={yLo - yHi}
-                                fill="rgba(56, 189, 248, 0.08)"
-                              />
-                            )}
-                            <line x1={x0} y1={y} x2={x1} y2={y} stroke={color} strokeWidth={1.8} />
                           </g>
                         );
-                      }
-
-                      // Multi-bit bus hexagon segment
-                      const bevel = Math.min(4, (x1 - x0) / 3);
-                      const pts = `${x0},${yMid} ${x0 + bevel},${yHi} ${x1 - bevel},${yHi} ${x1},${yMid} ${x1 - bevel},${yLo} ${x0 + bevel},${yLo}`;
-                      const label = formatBitsWithEnum(seg.v, radix, sig.enumLabels, sig.signed);
-                      const segW = x1 - x0;
-                      const showLabel = segW >= 24;
-                      const maxChars = Math.max(1, Math.floor((segW - 10) / 6.5));
-                      const clipped =
-                        label.length > maxChars
-                          ? `${label.slice(0, Math.max(1, maxChars - 1))}…`
-                          : label;
-
-                      return (
-                        <g key={i}>
-                          <polygon
-                            points={pts}
-                            fill={
-                              seg.v.includes('X')
-                                ? 'rgba(248, 113, 113, 0.16)'
-                                : 'rgba(56, 189, 248, 0.11)'
-                            }
-                            stroke={color}
-                            strokeWidth={1.3}
-                          />
-                          {showLabel && (
-                            <text
-                              x={(x0 + x1) / 2}
-                              y={yMid + 3.5}
-                              textAnchor="middle"
-                              fill="#e2e8f0"
-                              fontSize={10}
-                              fontFamily="ui-monospace, Menlo, monospace"
-                            >
-                              {clipped}
-                            </text>
-                          )}
-                        </g>
-                      );
-                    })}
-                  </g>
-                );
-              })}
+                      })}
+                    </g>
+                  );
+                },
+              )}
 
               {/* Interactive Time-Travel Cursor Line */}
               <line
@@ -532,6 +1023,89 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
               />
             </svg>
           </div>
+        </div>
+      )}
+      {signalMenu && (
+        <div
+          ref={signalMenuRef}
+          className="wave-context-menu"
+          style={{ left: signalMenu.x, top: signalMenu.y }}
+          role="menu"
+          aria-label={`${signalMenu.shortPath} の個別表示設定`}
+        >
+          <div className="wave-ctx-header">
+            <span className="wave-ctx-sig">{signalMenu.shortPath}</span>
+            <span className="wave-ctx-width">[{signalMenu.width}bit]</span>
+          </div>
+
+          <div className="wave-ctx-section">基数表示</div>
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={!signalRadixOverrides[signalMenu.path]}
+            className={`wave-ctx-item ${!signalRadixOverrides[signalMenu.path] ? 'active' : ''}`}
+            onClick={() => {
+              onChangeSignalRadix(signalMenu.path, 'inherit');
+              setSignalMenu(null);
+            }}
+          >
+            <span className="wave-ctx-check">
+              {!signalRadixOverrides[signalMenu.path] && <Check size={12} />}
+            </span>
+            <span>一括設定に従う ({radix.toUpperCase()})</span>
+          </button>
+
+          {RADIX_MENU_OPTIONS.map((opt) => {
+            const active = signalRadixOverrides[signalMenu.path] === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                className={`wave-ctx-item ${active ? 'active' : ''}`}
+                onClick={() => {
+                  onChangeSignalRadix(signalMenu.path, opt.value);
+                  setSignalMenu(null);
+                }}
+              >
+                <span className="wave-ctx-check">{active && <Check size={12} />}</span>
+                <span>{opt.label}</span>
+              </button>
+            );
+          })}
+
+          {signalMenu.width > 1 && (
+            <>
+              <div className="wave-ctx-divider" />
+              <div className="wave-ctx-section">波形表示形式</div>
+              {(
+                [
+                  ['bus', 'バス表示 (BUS)'],
+                  ['analog-step', 'アナログ・ステップ (STEP)'],
+                  ['analog-linear', 'アナログ・線形補間 (LINE)'],
+                ] as const
+              ).map(([m, label]) => {
+                const active = (signalModes[signalMenu.path] ?? 'bus') === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={active}
+                    className={`wave-ctx-item ${active ? 'active' : ''}`}
+                    onClick={() => {
+                      setSignalModes((prev) => ({ ...prev, [signalMenu.path]: m }));
+                      setSignalMenu(null);
+                    }}
+                  >
+                    <span className="wave-ctx-check">{active && <Check size={12} />}</span>
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </>
+          )}
         </div>
       )}
     </section>

@@ -1,4 +1,5 @@
 import { elaborateDesign } from './elaborator';
+import { computeMaxEventsForTime } from './simConfig';
 import {
   concatVec,
   formatVec,
@@ -82,7 +83,7 @@ interface PendingNba {
 export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}): SimResult {
   const startWall = performance.now();
   const maxTime = options.maxTime ?? 2000;
-  const maxEvents = options.maxEvents ?? 80_000;
+  const maxEvents = options.maxEvents ?? computeMaxEventsForTime(maxTime);
   const maxDeltaPerTime = options.maxDeltaPerTime ?? 64;
 
   const parsed = parseHdlProject(files);
