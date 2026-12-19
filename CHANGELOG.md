@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to **SchaltFlow Digital** are documented in this file.
+Versioning follows `vX.Y-rZ.W` (see [`docs/versioning.md`](./docs/versioning.md)).
+
+## [v0.1-r0.0] - 2026-12-20
+
+### Added
+
+- **Initial Launch of SchaltFlow Digital** (`/digital/`, Cloudflare Worker `schaltflow-digital`).
+- **Behavioral Verilog / SystemVerilog Core Engine (`src/core/`)**:
+  - 4-state (`0`/`1`/`X`/`Z`) arbitrary-width bit-vector engine (`logic4.ts`) including multi-driver IEEE 1364 resolution (`resolveLogicVecs`).
+  - Multi-file preprocessor & parser (`parser.ts`) supporting `` `define ``, `` `include ``, `package`, `typedef enum`, `typedef struct`, `module`, `parameter`/`localparam` (including parameter arrays and assignment patterns `'{...}` / `'{default: ...}`), continuous `wire x = expr;`, `assign`, `always_ff`/`always_comb`/`always_latch`/`always`, `initial`, `function`/`task` (ANSI & non-ANSI), `generate ... endgenerate` / `genvar` (`for` / `if`), `fork ... join`/`join_any`/`join_none`, `#delay`, `forever`, `repeat`, `for`, `while`, `do..while`, `break`/`continue`, `if/else`, `case/casez/casex`, `assert`, `real` arithmetic & `$cos`/`$sin`/`$rtoi`/`$clog2`, `$signed`/`$unsigned`/`$bits`/`$urandom`/`$readmemh`/`$readmemb`, `$display`/`$strobe`/`$monitor`/`$finish`/`$fatal`, `$time`, multi-dimensional packed/unpacked arrays, and hierarchical module instantiation.
+  - Elaborator (`elaborator.ts`) expanding `generate` blocks, canonical `inout` tri-state bus aliases, Hierarchy tree, Process & Register dataflow graph, and automatic FSM state/transition graph.
+  - Stratified IEEE 1364 discrete-event simulator (`simulator.ts`) with Active / Inactive / NBA / Postponed (`$strobe`/`$monitor`) regions, parallel `fork` coroutine scheduling, multi-driver `inout` bus contention (`0`/`1`/`Z`/`X`), time-travel `SimTrace`, `sampleAtTime()`, process trigger & FSM transition history, infinite-loop safety guard, and standard `.vcd` exporter.
+  - Web Worker execution client (`simWorker.ts` / `simClient.ts`) designed with a clean engine boundary for future Rust/WASM acceleration.
+- **Read-Only 3-View Time-Travel Visualizer (`VisualizerCanvas.tsx`)**:
+  - Hierarchy Block Diagram, Process & Register Dataflow Graph, and FSM State Transition Diagram synced live to the waveform time cursor.
+  - Full Mouse / Trackpad (`auto` / `trackpad` / `mouse`) + Touch (1-finger pan, 2-finger pinch zoom) viewport navigation matching `SchaltFlow-Logic` and `SchaltFlow-Analog`.
+- **Waveform Time-Travel Dock & Multi-File Code Editor**:
+  - 1:1 `ResizeObserver` SVG waveform viewer with scrubbing, Play/Pause, Prev/Next event stepping, radix switcher, `$display`/`$strobe`/`$monitor` console, and `.vcd` download.
+  - Multi-file `.sv` / `.v` / `.svh` code editor with realtime HDL syntax highlighting, error-line highlighting, collapsible Module Hierarchy Tree, tabs with inline New HDL / File Import buttons, top module selection, instant hover tooltips, and 3 built-in multi-file sample projects (`Traffic Light FSM`, `4-bit ALU Pipeline`, `UART TX`).
+- **SchaltFlow Suite Integration**:
+  - Local-First persistence (`schaltflow-digital:*`), 4-choice New Project workflow (Save JSON / Cloud Sync / Discard / Cancel), Hub Cloud Sync (`/api/projects`, `app: 'digital'`), PWA scoped to `/digital/`, and responsive touch UI.

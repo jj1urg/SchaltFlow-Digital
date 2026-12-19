@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "schaltflow-digital",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "base_path": "/digital",
+    "not_found_handling": "single-page-application",
+  },
+  "previews": {},
+}

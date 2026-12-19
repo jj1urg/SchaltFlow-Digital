@@ -1,0 +1,643 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Code2, Layers } from 'lucide-react';
+import { CloudConflictModal } from './components/CloudSyncUi';
+import { CodePanel } from './components/CodePanel';
+import { NewProjectModal } from './components/NewProjectModal';
+import { TopBar } from './components/TopBar';
+import { VisualizerCanvas } from './components/VisualizerCanvas';
+import { WaveformDock } from './components/WaveformDock';
+import { buildFeedbackIssueUrl } from './core/feedback';
+import { parseHdlProject } from './core/parser';
+import {
+  createBlankDigitalProject,
+  NewProjectChoice,
+  shouldConfirmBeforeNewProject,
+} from './core/projectLifecycle';
+import { createProjectFromSample } from './core/samples';
+import { createSimEngineClient, SimEngineClient } from './core/simClient';
+import { exportVcd, sampleAtTime } from './core/simulator';
+import type {
+  DigitalProject,
+  HdlSourceFile,
+  InputMode,
+  SimResult,
+  VisualizerView,
+  WaveformRadix,
+} from './core/types';
+import { APP_VERSION } from './core/version';
+import { useCloudSync } from './store/useCloudSync';
+
+const STORAGE_PROJECT_KEY = 'schaltflow-digital:project';
+const STORAGE_INPUT_MODE_KEY = 'schaltflow-digital:inputMode';
+
+function loadInitialProject(): DigitalProject {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_PROJECT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DigitalProject>;
+      if (parsed && Array.isArray(parsed.files) && parsed.files.length > 0) {
+        const savedInput = window.localStorage.getItem(STORAGE_INPUT_MODE_KEY) as InputMode | null;
+        return {
+          version: 1,
+          name: parsed.name || 'Untitled Digital Project',
+          topModule: parsed.topModule || '',
+          activeFileId: parsed.activeFileId || parsed.files[0].id,
+          files: parsed.files,
+          watchedSignals: Array.isArray(parsed.watchedSignals) ? parsed.watchedSignals : [],
+          settings: {
+            inputMode: savedInput || parsed.settings?.inputMode || 'auto',
+            maxSimTime: parsed.settings?.maxSimTime || 2000,
+            radix: parsed.settings?.radix || 'hex',
+          },
+        };
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  const initial = createProjectFromSample('traffic_fsm');
+  try {
+    const savedInput = window.localStorage.getItem(STORAGE_INPUT_MODE_KEY) as InputMode | null;
+    if (savedInput === 'auto' || savedInput === 'trackpad' || savedInput === 'mouse') {
+      initial.settings.inputMode = savedInput;
+    }
+  } catch {
+    // ignore
+  }
+  return initial;
+}
+
+export const App: React.FC = () => {
+  const [project, setProject] = useState<DigitalProject>(() => loadInitialProject());
+  const [simResult, setSimResult] = useState<SimResult | null>(null);
+  const [isSimulating, setIsSimulating] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [view, setView] = useState<VisualizerView>('fsm');
+  const [scopePath, setScopePath] = useState('');
+  const [selectedFsmId, setSelectedFsmId] = useState('');
+  const [codeWidth, setCodeWidth] = useState(() =>
+    typeof window !== 'undefined' ? Math.max(300, Math.round(window.innerWidth * 0.5)) : 640,
+  );
+  const [dockHeight, setDockHeight] = useState(() =>
+    typeof window !== 'undefined' ? Math.max(200, Math.round(window.innerHeight * 0.35)) : 300,
+  );
+  const [toast, setToast] = useState<string | null>(null);
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
+  const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
+  const [isPristineBlank, setIsPristineBlank] = useState(false);
+
+  // Touch / compact responsive detection (consistent with Logic & Analog)
+  const [isCompact, setIsCompact] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 860 : false,
+  );
+  const [isTouchUi, setIsTouchUi] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 860
+      : false,
+  );
+  const [mobilePane, setMobilePane] = useState<'code' | 'vis' | 'wave'>('vis');
+
+  const engineRef = useRef<SimEngineClient | null>(null);
+  const runSeqRef = useRef(0);
+  const initialProjectRef = useRef(project);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      const narrow = window.innerWidth < 860;
+      const coarse = window.matchMedia('(pointer: coarse)').matches;
+      setIsCompact(narrow);
+      setIsTouchUi(coarse || narrow);
+      setCodeWidth((prev) => Math.max(260, Math.min(Math.round(window.innerWidth * 0.7), prev)));
+      setDockHeight((prev) => Math.max(150, Math.min(Math.round(window.innerHeight * 0.65), prev)));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Persist project & inputMode in schaltflow-digital:* namespace
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_PROJECT_KEY, JSON.stringify(project));
+      window.localStorage.setItem(STORAGE_INPUT_MODE_KEY, project.settings.inputMode);
+    } catch {
+      // ignore quota errors
+    }
+  }, [project]);
+
+  // Available module names for Top selector
+  const availableModules = useMemo(() => {
+    try {
+      return parseHdlProject(project.files).moduleOrder;
+    } catch {
+      return [];
+    }
+  }, [project.files]);
+
+  const runSimForProject = useCallback(
+    async (targetProj: DigitalProject, silentToast = false) => {
+      if (!engineRef.current) engineRef.current = createSimEngineClient();
+      const runId = ++runSeqRef.current;
+      setIsSimulating(true);
+      setIsPlaying(false);
+      try {
+        const res = await engineRef.current.run(targetProj.files, {
+          topModule: targetProj.topModule || undefined,
+          maxTime: targetProj.settings.maxSimTime || 2000,
+        });
+        if (res.aborted || runId !== runSeqRef.current) return;
+        setSimResult(res);
+        if (res.ok && res.elaborated && res.trace) {
+          // Focus first child DUT if root is a testbench, else root
+          const rootInst = res.elaborated.instanceMap[res.elaborated.rootPath];
+          const preferredScope =
+            rootInst && rootInst.children.length > 0
+              ? rootInst.children[0]
+              : res.elaborated.rootPath;
+          setScopePath((prev) =>
+            prev && res.elaborated!.instanceMap[prev] ? prev : preferredScope,
+          );
+          if (res.elaborated.fsms.length > 0) {
+            setSelectedFsmId((prev) =>
+              res.elaborated!.fsms.some((f) => f.id === prev) ? prev : res.elaborated!.fsms[0].id,
+            );
+          } else {
+            setSelectedFsmId('');
+            setView((cur) => (cur === 'fsm' ? 'process' : cur));
+          }
+
+          // Start cursor near an interesting midpoint or 0
+          const ts = res.trace.timestamps;
+          setCurrentTime(ts.length > 2 ? ts[Math.min(ts.length - 1, 2)] : 0);
+
+          if (!silentToast) {
+            notify(
+              `シミュレーション完了 (${res.trace.endTime}${res.trace.timescale}, ${res.stats.eventsProcessed} events, ${res.stats.elapsedMs.toFixed(1)}ms)`,
+            );
+          }
+        } else if (!silentToast) {
+          const errCount = res.diagnostics.filter((d) => d.severity === 'error').length;
+          notify(`シミュレーションエラー (${errCount} 件)`);
+        }
+      } finally {
+        if (runId === runSeqRef.current) {
+          setIsSimulating(false);
+        }
+      }
+    },
+    [notify],
+  );
+
+  // Initialize Web Worker engine and run initial simulation (React StrictMode safe)
+  useEffect(() => {
+    engineRef.current = createSimEngineClient();
+    void runSimForProject(initialProjectRef.current, true);
+    return () => {
+      engineRef.current?.dispose();
+      engineRef.current = null;
+    };
+  }, [runSimForProject]);
+
+  // Playback timer stepping smoothly through trace timestamps
+  useEffect(() => {
+    if (!isPlaying || !simResult?.trace) return;
+    const ts = simResult.trace.timestamps;
+    if (ts.length <= 1) {
+      setIsPlaying(false);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setCurrentTime((cur) => {
+        const next = ts.find((t) => t > cur);
+        if (next === undefined) {
+          return ts[0];
+        }
+        return next;
+      });
+    }, 340);
+    return () => window.clearInterval(timer);
+  }, [isPlaying, simResult?.trace]);
+
+  // Time-travel snapshot at currentTime (O(log N) binary search, zero re-simulation)
+  const snapshot = useMemo(() => {
+    if (!simResult?.trace) return null;
+    return sampleAtTime(simResult.trace, currentTime, simResult.elaborated);
+  }, [simResult, currentTime]);
+
+  // Cloud Sync (SchaltFlow Hub `/api/projects`, appType: 'digital')
+  const cloudSync = useCloudSync<DigitalProject>({
+    appType: 'digital',
+    project,
+    projectName: project.name,
+    onApplyRemoteProject: (remoteData, meta) => {
+      const normalized: DigitalProject = {
+        ...remoteData,
+        name: meta.name || remoteData.name,
+      };
+      setProject(normalized);
+      setIsPristineBlank(false);
+      void runSimForProject(normalized, true);
+    },
+    onNotify: notify,
+  });
+
+  useEffect(() => {
+    if (cloudSync.syncState.conflict) {
+      setConflictModalOpen(true);
+    }
+  }, [cloudSync.syncState.conflict]);
+
+  const resetToBlankProject = useCallback(
+    (toastMsg = '新規プロジェクトを作成しました') => {
+      const blank = createBlankDigitalProject(project.settings.inputMode);
+      cloudSync.detachToLocal();
+      setProject(blank);
+      setIsPristineBlank(true);
+      setView('process');
+      setNewProjectModalOpen(false);
+      void runSimForProject(blank, true);
+      notify(toastMsg);
+    },
+    [cloudSync, notify, project.settings.inputMode, runSimForProject],
+  );
+
+  const handleRequestNewProject = () => {
+    const needConfirm = shouldConfirmBeforeNewProject({
+      syncStatus: cloudSync.syncState.status,
+      linkedProjectId: cloudSync.syncState.projectId,
+      isPristineBlank,
+    });
+    if (!needConfirm) {
+      resetToBlankProject();
+      return;
+    }
+    setNewProjectModalOpen(true);
+  };
+
+  const handleNewProjectChoice = async (choice: NewProjectChoice) => {
+    if (choice === 'cancel') {
+      setNewProjectModalOpen(false);
+      return;
+    }
+    if (choice === 'save_cloud') {
+      const saved = await cloudSync.saveToCloudNow();
+      if (saved) {
+        resetToBlankProject('クラウドへ保存し、新規プロジェクトを作成しました');
+      }
+      return;
+    }
+    if (choice === 'save_local') {
+      handleSaveProjectFile();
+      resetToBlankProject('ローカルへ保存し、新規プロジェクトを作成しました');
+      return;
+    }
+    resetToBlankProject('前のプロジェクトを破棄し、新規プロジェクトを作成しました');
+  };
+
+  const handleSelectSample = (sampleId: string) => {
+    const next = createProjectFromSample(sampleId);
+    next.settings.inputMode = project.settings.inputMode;
+    cloudSync.detachToLocal();
+    setProject(next);
+    setIsPristineBlank(false);
+    setView(sampleId === 'alu_pipeline' ? 'hierarchy' : 'fsm');
+    void runSimForProject(next, false);
+  };
+
+  const handleUpdateFileContent = (id: string, content: string) => {
+    setIsPristineBlank(false);
+    setProject((prev) => ({
+      ...prev,
+      files: prev.files.map((f) => (f.id === id ? { ...f, content } : f)),
+    }));
+  };
+
+  const handleAddFile = () => {
+    const idx = project.files.length + 1;
+    const name = window.prompt('新規ファイル名 (.sv / .v / .svh)', `module_${idx}.sv`);
+    if (!name || !name.trim()) return;
+    const clean = name.trim();
+    const id = `file_${Date.now()}`;
+    const newFile: HdlSourceFile = {
+      id,
+      name: clean,
+      content: `module ${clean.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]/g, '_')} (\n  input  logic clk,\n  input  logic rst_n\n);\n\nendmodule\n`,
+    };
+    setIsPristineBlank(false);
+    setProject((prev) => ({
+      ...prev,
+      activeFileId: id,
+      files: [...prev.files, newFile],
+    }));
+  };
+
+  const handleDeleteFile = (id: string) => {
+    setIsPristineBlank(false);
+    setProject((prev) => {
+      const rest = prev.files.filter((f) => f.id !== id);
+      if (rest.length === 0) return prev;
+      return {
+        ...prev,
+        files: rest,
+        activeFileId: prev.activeFileId === id ? rest[0].id : prev.activeFileId,
+      };
+    });
+  };
+
+  const handleUploadFiles = (fileList: FileList) => {
+    const reads = Array.from(fileList).map(
+      (file) =>
+        new Promise<HdlSourceFile>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () =>
+            resolve({
+              id: `up_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name,
+              content: typeof reader.result === 'string' ? reader.result : '',
+            });
+          reader.readAsText(file);
+        }),
+    );
+    void Promise.all(reads).then((loaded) => {
+      if (loaded.length === 0) return;
+      setIsPristineBlank(false);
+      setProject((prev) => ({
+        ...prev,
+        activeFileId: loaded[0].id,
+        files: [...prev.files, ...loaded],
+      }));
+      notify(`${loaded.length} 件の HDL ファイルを読み込みました`);
+    });
+  };
+
+  const handleToggleWatchSignal = (path: string) => {
+    setProject((prev) => {
+      const exists = prev.watchedSignals.includes(path);
+      return {
+        ...prev,
+        watchedSignals: exists
+          ? prev.watchedSignals.filter((p) => p !== path)
+          : [...prev.watchedSignals, path],
+      };
+    });
+  };
+
+  const handleSaveProjectFile = () => {
+    const blob = new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(project.name || 'schaltflow-digital').replace(/\s+/g, '_')}.sdproj.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notify('プロジェクトファイル (.sdproj.json) を保存しました');
+  };
+
+  const handleLoadProjectFile = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const text = typeof reader.result === 'string' ? reader.result : '';
+        const parsed = JSON.parse(text) as DigitalProject;
+        if (!parsed || !Array.isArray(parsed.files) || parsed.files.length === 0) {
+          notify('不正なプロジェクトファイルです');
+          return;
+        }
+        cloudSync.detachToLocal();
+        setProject(parsed);
+        setIsPristineBlank(false);
+        void runSimForProject(parsed, false);
+      } catch {
+        notify('プロジェクトファイルの読み込みに失敗しました');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleExportVcd = () => {
+    if (!simResult?.trace) return;
+    const vcd = exportVcd(simResult.trace);
+    const blob = new Blob([vcd], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(project.topModule || 'waveform').replace(/\s+/g, '_')}.vcd`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notify('VCD ファイル (.vcd) をダウンロードしました');
+  };
+
+  const handleOpenFeedback = () => {
+    const url = buildFeedbackIssueUrl(APP_VERSION.full, {
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      devicePixelRatio: window.devicePixelRatio,
+      isTouchUi,
+      coarsePointer: window.matchMedia('(pointer: coarse)').matches,
+      maxTouchPoints: navigator.maxTouchPoints ?? 0,
+      isStandalone: window.matchMedia('(display-mode: standalone)').matches,
+      inputMode: project.settings.inputMode,
+      userAgent: navigator.userAgent,
+      settingsSummary: `view=${view}, radix=${project.settings.radix}, files=${project.files.length}`,
+    });
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
+  // Drag handle to resize desktop CodePanel width
+  const startCodeResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = codeWidth;
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(260, Math.min(window.innerWidth * 0.7, startW + (ev.clientX - startX)));
+      setCodeWidth(Math.round(next));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const codeNode = (
+    <CodePanel
+      files={project.files}
+      activeFileId={project.activeFileId}
+      onSelectFile={(id) => setProject((p) => ({ ...p, activeFileId: id }))}
+      onUpdateFileContent={handleUpdateFileContent}
+      onAddFile={handleAddFile}
+      onDeleteFile={handleDeleteFile}
+      onUploadFiles={handleUploadFiles}
+      topModule={project.topModule || simResult?.elaborated?.topModule || ''}
+      availableModules={availableModules}
+      onChangeTopModule={(top) => setProject((p) => ({ ...p, topModule: top }))}
+      diagnostics={simResult?.diagnostics ?? []}
+      onRunSim={() => void runSimForProject(project)}
+    />
+  );
+
+  const visNode = (
+    <VisualizerCanvas
+      elaborated={simResult?.elaborated ?? null}
+      snapshot={snapshot}
+      view={view}
+      onChangeView={setView}
+      scopePath={scopePath}
+      onChangeScopePath={setScopePath}
+      selectedFsmId={selectedFsmId}
+      onChangeFsmId={setSelectedFsmId}
+      inputMode={project.settings.inputMode}
+      onChangeInputMode={(inputMode: InputMode) =>
+        setProject((p) => ({ ...p, settings: { ...p.settings, inputMode } }))
+      }
+      radix={project.settings.radix}
+      onToggleWatchSignal={handleToggleWatchSignal}
+    />
+  );
+
+  const waveNode = (
+    <WaveformDock
+      trace={simResult?.trace ?? null}
+      currentTime={currentTime}
+      onChangeTime={(t) => {
+        setIsPlaying(false);
+        setCurrentTime(t);
+      }}
+      isPlaying={isPlaying}
+      onTogglePlay={() => setIsPlaying((v) => !v)}
+      watchedSignals={project.watchedSignals}
+      onToggleWatchSignal={handleToggleWatchSignal}
+      radix={project.settings.radix}
+      onChangeRadix={(radix: WaveformRadix) =>
+        setProject((p) => ({ ...p, settings: { ...p.settings, radix } }))
+      }
+      onExportVcd={handleExportVcd}
+      height={isCompact ? 9999 : dockHeight}
+      onResizeHeight={setDockHeight}
+    />
+  );
+
+  return (
+    <div className={`app-shell ${isTouchUi ? 'touch-ui' : ''}`}>
+      <TopBar
+        projectName={project.name}
+        onRenameProject={(name) => {
+          setIsPristineBlank(false);
+          setProject((p) => ({ ...p, name }));
+        }}
+        isSimulating={isSimulating}
+        onRunSim={() => void runSimForProject(project)}
+        onSelectSample={handleSelectSample}
+        onNewProject={handleRequestNewProject}
+        onSaveProjectFile={handleSaveProjectFile}
+        onLoadProjectFile={handleLoadProjectFile}
+        onExportVcd={handleExportVcd}
+        canExportVcd={Boolean(simResult?.trace)}
+        onOpenFeedback={handleOpenFeedback}
+        cloudSync={{
+          authChecked: cloudSync.authChecked,
+          user: cloudSync.user,
+          quota: cloudSync.quota,
+          syncState: cloudSync.syncState,
+          cloudProjects: cloudSync.cloudProjects,
+          loadingCloudList: cloudSync.loadingCloudList,
+          busyAction: cloudSync.busyAction,
+          onRefreshCloudProjects: () => void cloudSync.refreshCloudProjects(),
+          onSaveToCloudNow: () => void cloudSync.saveToCloudNow(),
+          onSaveAsNewCloudProject: () => void cloudSync.saveAsNewCloudProject(),
+          onOpenCloudProject: (id) => void cloudSync.openCloudProject(id),
+          onOpenConflictModal: () => setConflictModalOpen(true),
+          onSignOut: () => void cloudSync.signOut(),
+        }}
+      />
+
+      {isCompact ? (
+        <main className="mobile-workspace">
+          <div className="mobile-pane-host">
+            {mobilePane === 'code' && codeNode}
+            {mobilePane === 'vis' && visNode}
+            {mobilePane === 'wave' && waveNode}
+          </div>
+          <nav className="mobile-tabbar" aria-label="モバイル画面切替">
+            <button
+              type="button"
+              className={`mobile-tab-btn ${mobilePane === 'code' ? 'active' : ''}`}
+              onClick={() => setMobilePane('code')}
+            >
+              <Code2 size={16} />
+              <span>コード</span>
+            </button>
+            <button
+              type="button"
+              className={`mobile-tab-btn ${mobilePane === 'vis' ? 'active' : ''}`}
+              onClick={() => setMobilePane('vis')}
+            >
+              <Layers size={16} />
+              <span>ビジュアライズ</span>
+            </button>
+            <button
+              type="button"
+              className={`mobile-tab-btn ${mobilePane === 'wave' ? 'active' : ''}`}
+              onClick={() => setMobilePane('wave')}
+            >
+              <Activity size={16} />
+              <span>波形 · t={currentTime}</span>
+            </button>
+          </nav>
+        </main>
+      ) : (
+        <main className="desktop-workspace">
+          <div className="desktop-top-split">
+            <div className="code-pane-host" style={{ width: codeWidth }}>
+              {codeNode}
+            </div>
+            <div
+              className="vertical-splitter"
+              onPointerDown={startCodeResize}
+              title="ドラッグしてエディタ幅を調整"
+            />
+            <div className="vis-pane-host">{visNode}</div>
+          </div>
+          {waveNode}
+        </main>
+      )}
+
+      {toast && (
+        <div className="toast-pill" role="status">
+          {toast}
+        </div>
+      )}
+
+      {newProjectModalOpen && (
+        <NewProjectModal
+          projectName={project.name}
+          userLoggedIn={Boolean(cloudSync.user)}
+          linkedProjectId={cloudSync.syncState.projectId}
+          syncStatus={cloudSync.syncState.status}
+          busy={cloudSync.busyAction}
+          onChoice={(choice) => void handleNewProjectChoice(choice)}
+        />
+      )}
+
+      {conflictModalOpen && cloudSync.syncState.conflict && (
+        <CloudConflictModal
+          conflict={cloudSync.syncState.conflict}
+          currentProjectName={project.name}
+          busy={cloudSync.busyAction}
+          onResolve={(choice, newName) => {
+            void cloudSync.resolveConflict(choice, newName).then(() => setConflictModalOpen(false));
+          }}
+          onClose={() => setConflictModalOpen(false)}
+        />
+      )}
+    </div>
+  );
+};

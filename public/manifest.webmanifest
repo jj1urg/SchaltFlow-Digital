@@ -1,0 +1,19 @@
+{
+  "id": "/digital/",
+  "name": "SchaltFlow Digital — Behavioral HDL Simulator & Visualizer",
+  "short_name": "SF Digital",
+  "description": "Browser-first behavioral Verilog/SystemVerilog discrete-event simulator with waveform time-travel and live Hierarchy / Process / FSM visualization",
+  "start_url": "/digital/",
+  "scope": "/digital/",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#0b1120",
+  "lang": "ja",
+  "icons": [
+    {
+      "src": "/digital/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
