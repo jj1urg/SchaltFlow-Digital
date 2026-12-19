@@ -1,0 +1,32 @@
+/digital/og-image.png
+  Content-Type: image/png
+  Cache-Control: public, max-age=86400
+  Access-Control-Allow-Origin: *
+
+/digital/favicon.svg
+  Content-Type: image/svg+xml
+  Cache-Control: public, max-age=86400
+
+/digital/favicon-32.png
+  Content-Type: image/png
+  Cache-Control: public, max-age=86400
+
+/digital/apple-touch-icon.png
+  Content-Type: image/png
+  Cache-Control: public, max-age=86400
+
+/digital/icon-192.png
+  Content-Type: image/png
+  Cache-Control: public, max-age=86400
+
+/digital/icon-512.png
+  Content-Type: image/png
+  Cache-Control: public, max-age=86400
+
+/digital/manifest.webmanifest
+  Content-Type: application/manifest+json
+  Cache-Control: public, max-age=3600
+
+/digital/sw.js
+  Content-Type: application/javascript; charset=utf-8
+  Cache-Control: no-cache

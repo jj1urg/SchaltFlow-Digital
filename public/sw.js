@@ -5,12 +5,14 @@
 
 const BASE_PATH = '/digital/';
 const CACHE_PREFIX = 'schaltflow-digital-static-';
-const CACHE_NAME = `${CACHE_PREFIX}v0.1-r0.0`;
+const CACHE_NAME = `${CACHE_PREFIX}v0.1-r0.1`;
 const PRECACHE_URLS = [
   `${BASE_PATH}`,
   `${BASE_PATH}index.html`,
   `${BASE_PATH}manifest.webmanifest`,
   `${BASE_PATH}favicon.svg`,
+  `${BASE_PATH}favicon-32.png`,
+  `${BASE_PATH}icon-192.png`,
 ];
 
 self.addEventListener('install', (event) => {

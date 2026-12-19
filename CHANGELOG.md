@@ -3,6 +3,16 @@
 All notable changes to **SchaltFlow Digital** are documented in this file.
 Versioning follows `vX.Y-rZ.W` (see [`docs/versioning.md`](./docs/versioning.md)).
 
+## [v0.1-r0.1] - 2026-12-20
+
+### Added / Changed
+
+- **Icons, PWA & OGP Assets** (`public/{favicon-32,apple-touch-icon,icon-192,icon-512,og-image}.png`, `public/manifest.webmanifest`, `public/sw.js`, `public/_headers`, `index.html`):
+  - Generated PNG favicons, full-bleed opaque iOS/Android maskable PWA icons, and 1200×630 Open Graph preview image (`og-image.png`).
+  - Unified PWA `short_name` to `SchaltFlow Digital` and added Cloudflare static asset headers (`public/_headers`).
+- **SEO & AI Search Metadata** (`index.html`):
+  - Added `<link rel="canonical">`, `robots` / `keywords`, `SoftwareApplication` JSON-LD structured data, and `<noscript>` fallback summary.
+
 ## [v0.1-r0.0] - 2026-12-20
 
 ### Added
