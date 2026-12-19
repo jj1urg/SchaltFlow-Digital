@@ -3,6 +3,12 @@
 All notable changes to **SchaltFlow Digital** are documented in this file.
 Versioning follows `vX.Y-rZ.W` (see [`docs/versioning.md`](./docs/versioning.md)).
 
+## [v0.1-r0.2] - 2026-12-20
+
+### Added
+
+- Added `LICENSE` (MIT License, Copyright (c) 2026 JJ1URG) and `"license": "MIT"` in `package.json`.
+
 ## [v0.1-r0.1] - 2026-12-20
 
 ### Added / Changed
