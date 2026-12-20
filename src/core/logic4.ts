@@ -450,6 +450,20 @@ export function formatBitsWithEnum(
 }
 
 /**
+ * Group wide binary strings into 4-bit nibbles from LSB (e.g. `1_0110`) for readable wrapping.
+ */
+export function formatGroupedBinary(bits: string): string {
+  if (bits.length <= 4) return bits;
+  const rem = bits.length % 4;
+  const groups: string[] = [];
+  if (rem > 0) groups.push(bits.slice(0, rem));
+  for (let i = rem; i < bits.length; i += 4) {
+    groups.push(bits.slice(i, i + 4));
+  }
+  return groups.join('_');
+}
+
+/**
  * IEEE 1364 4-state multi-driver bus resolution:
  * - Z floats (ignored if any non-Z driver exists)
  * - 0 vs 1 contention -> X

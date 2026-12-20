@@ -27,7 +27,7 @@ import {
   Viewport,
   WheelPanSample,
 } from '../canvas/viewport';
-import { formatBitsWithEnum } from '../core/logic4';
+import { formatBitsWithEnum, formatGroupedBinary } from '../core/logic4';
 import type {
   ElaboratedDesign,
   InputMode,
@@ -669,7 +669,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
                     inspectedSig.signed,
                   )}
                 </code>
-                <span className="vis-inspect-bin">({inspectedBits})</span>
+                <span className="vis-inspect-bin">({formatGroupedBinary(inspectedBits)})</span>
               </div>
             )}
             {inspected.kind === 'instance' && inspected.instancePath && (

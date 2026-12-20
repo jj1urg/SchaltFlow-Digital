@@ -3,6 +3,15 @@
 All notable changes to **SchaltFlow Digital** are documented in this file.
 Versioning follows `vX.Y-rZ.W` (see [`docs/versioning.md`](./docs/versioning.md)).
 
+## [v0.2-r0.1] - 2026-12-21
+
+### Fixed / Changed
+
+- **Process & Register Inspector Popup Overflow Fix** (`src/core/logic4.ts`, `src/components/VisualizerCanvas.tsx`, `src/styles.css`, `tests/waveform_analog.test.ts`):
+  - Added 4-bit nibble grouping (`formatGroupedBinary`) and clean line wrapping (`flex-wrap`, `overflow-wrap: anywhere`) so wide multi-bit registers (e.g., 44-bit / 48-bit) stay inside `.vis-inspect-card` without overflowing.
+- **OGP Image Alignment** (`public/og-image.png`, `index.html`):
+  - Regenerated 1200×630 `og-image.png` using the exact `favicon.svg` 90° square-wave icon inline beside the `SchaltFlow Digital` title to match `SchaltFlow Logic` / `SchaltFlow Analog`, and bumped `og:image` query to `?v=2`.
+
 ## [v0.2-r0.0] - 2026-12-20
 
 ### Added

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { formatGroupedBinary } from '../src/core/logic4';
 import {
   buildAnalogTrace,
   computeAnalogRange,
@@ -215,5 +216,12 @@ describe('SchaltFlow Digital — Multi-bit Analog Waveform Helpers', () => {
     });
     expect(analog.runs).toHaveLength(1);
     expect(analog.runs[0].strokePath).toContain('1310');
+  });
+
+  it('groups wide binary bit strings by 4-bit nibbles from LSB for clean wrapped display', () => {
+    expect(formatGroupedBinary('1')).toBe('1');
+    expect(formatGroupedBinary('1010')).toBe('1010');
+    expect(formatGroupedBinary('10110')).toBe('1_0110');
+    expect(formatGroupedBinary('1100101011110000')).toBe('1100_1010_1111_0000');
   });
 });
