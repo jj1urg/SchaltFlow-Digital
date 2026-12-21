@@ -17,6 +17,7 @@ import type {
   GenerateItemAst,
   HierarchyInstance,
   InstAst,
+  InterfaceAst,
   LogicVec,
   LValueAst,
   ModuleAst,
@@ -110,6 +111,14 @@ export function exprToLabel(expr: ExprAst): string {
       return `'{${expr.defaultExpr ? `default: ${exprToLabel(expr.defaultExpr)}` : `${expr.items.length} items`}}`;
     case 'rep':
       return `{${exprToLabel(expr.count)}{${expr.items.map(exprToLabel).join(', ')}}}`;
+    case 'inside':
+      return `${exprToLabel(expr.expr)} inside {${expr.items
+        .map((it) =>
+          it.kind === 'val'
+            ? exprToLabel(it.expr)
+            : `[${exprToLabel(it.lo)}:${exprToLabel(it.hi)}]`,
+        )
+        .join(', ')}}`;
   }
 }
 
@@ -128,6 +137,9 @@ function collectExprIds(expr: ExprAst, out: Set<string>) {
       out.add(expr.parts.join('.'));
       break;
     case 'member':
+      if (expr.target.kind === 'id') {
+        out.add(`${expr.target.name}.${expr.field}`);
+      }
       collectExprIds(expr.target, out);
       break;
     case 'index':
@@ -162,6 +174,16 @@ function collectExprIds(expr: ExprAst, out: Set<string>) {
       collectExprIds(expr.left, out);
       collectExprIds(expr.right, out);
       break;
+    case 'inside':
+      collectExprIds(expr.expr, out);
+      for (const it of expr.items) {
+        if (it.kind === 'val') collectExprIds(it.expr, out);
+        else {
+          collectExprIds(it.lo, out);
+          collectExprIds(it.hi, out);
+        }
+      }
+      break;
     case 'ternary':
       collectExprIds(expr.cond, out);
       collectExprIds(expr.thenExpr, out);
@@ -179,6 +201,7 @@ function collectLValueTargets(lv: LValueAst, writes: Set<string>, reads: Set<str
       break;
     case 'member':
       writes.add(lv.target);
+      writes.add(`${lv.target}.${lv.field}`);
       break;
     case 'index':
       writes.add(lv.target);
@@ -266,6 +289,15 @@ function collectStmtDeps(stmt: StmtAst, reads: Set<string>, writes: Set<string>)
     case 'fork':
       stmt.stmts.forEach((s) => collectStmtDeps(s, reads, writes));
       break;
+    case 'wait':
+      collectExprIds(stmt.cond, reads);
+      if (stmt.stmt) collectStmtDeps(stmt.stmt, reads, writes);
+      break;
+    case 'trigger_event':
+      writes.add(stmt.name);
+      break;
+    case 'wait_fork':
+    case 'disable_fork':
     case 'break':
     case 'continue':
       break;
@@ -580,6 +612,16 @@ function substExpr(expr: ExprAst, env: Record<string, number>): ExprAst {
       return { ...expr, arg: substExpr(expr.arg, env) };
     case 'binary':
       return { ...expr, left: substExpr(expr.left, env), right: substExpr(expr.right, env) };
+    case 'inside':
+      return {
+        ...expr,
+        expr: substExpr(expr.expr, env),
+        items: expr.items.map((it) =>
+          it.kind === 'val'
+            ? { kind: 'val', expr: substExpr(it.expr, env) }
+            : { kind: 'range', lo: substExpr(it.lo, env), hi: substExpr(it.hi, env) },
+        ),
+      };
     case 'ternary':
       return {
         ...expr,
@@ -632,6 +674,12 @@ function substStmt(stmt: StmtAst, env: Record<string, number>): StmtAst {
       };
     case 'event':
       return { ...stmt, stmt: stmt.stmt ? substStmt(stmt.stmt, env) : undefined };
+    case 'wait':
+      return {
+        ...stmt,
+        cond: substExpr(stmt.cond, env),
+        stmt: stmt.stmt ? substStmt(stmt.stmt, env) : undefined,
+      };
     case 'if':
       return {
         ...stmt,
@@ -800,6 +848,9 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
   const processes: ElaboratedProcess[] = [];
   const portBindings: PortBinding[] = [];
   const inoutAliases: Record<string, string> = {};
+  const signalAliases: Record<string, string> = {};
+  const interfaceMembersByInst = new Map<string, string[]>();
+  const interfacePortTargets = new Map<string, string>();
   const fsms: FsmGraph[] = [];
 
   if (!topModule || !parsed.modules[topModule]) {
@@ -821,12 +872,145 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
       processes,
       portBindings,
       inoutAliases,
+      signalAliases,
       fsms,
       diagnostics,
     };
   }
 
   const MAX_DEPTH = 12;
+
+  const elaborateInterfaceInstance = (
+    iface: InterfaceAst,
+    instPath: string,
+    instName: string,
+    parentPath: string,
+    paramOverrideValues: Record<string, number>,
+  ): HierarchyInstance => {
+    const consts: Record<string, LogicVec> = {};
+    const resolvedParams: Record<string, number> = {};
+    for (const p of iface.params) {
+      const val =
+        paramOverrideValues[p.name] !== undefined
+          ? paramOverrideValues[p.name]
+          : evalConstExpr(p.defaultExpr, consts);
+      resolvedParams[p.name] = val;
+      consts[p.name] = vecFromInt(val, 32, true);
+    }
+    instanceConsts[instPath] = consts;
+    instanceConstArrays[instPath] = {};
+    instanceFunctions[instPath] = {};
+    instanceTasks[instPath] = {};
+
+    const memberNames: string[] = [];
+    const elabPorts: ElaboratedPort[] = [];
+
+    const calcWidth = (range?: RangeAst, packedRanges?: RangeAst[], defaultW = 1): number => {
+      const pList = packedRanges && packedRanges.length > 0 ? packedRanges : range ? [range] : [];
+      if (pList.length === 0) return defaultW;
+      return pList.reduce((acc, r) => {
+        const msb = evalConstExpr(r.msb, consts);
+        const lsb = evalConstExpr(r.lsb, consts);
+        return acc * Math.max(1, Math.abs(msb - lsb) + 1);
+      }, 1);
+    };
+
+    for (const port of iface.ports) {
+      const w = calcWidth(port.range, port.packedRanges, 1);
+      const sigPath = `${instPath}.${port.name}`;
+      if (!signalMap[sigPath]) {
+        const sig: ElaboratedSignal = {
+          path: sigPath,
+          name: port.name,
+          instancePath: instPath,
+          width: w,
+          signed: port.signed,
+          kind:
+            port.direction === 'input'
+              ? 'port_in'
+              : port.direction === 'output'
+                ? 'port_out'
+                : 'port_inout',
+        };
+        signalMap[sigPath] = sig;
+        signals.push(sig);
+      }
+      memberNames.push(port.name);
+      elabPorts.push({
+        name: port.name,
+        direction: port.direction,
+        signalPath: sigPath,
+        width: w,
+      });
+    }
+
+    for (const d of iface.decls) {
+      const defaultW = d.kind === 'int' || d.kind === 'real' ? 32 : 1;
+      const w = calcWidth(d.range, d.packedRanges, defaultW);
+      const sigPath = `${instPath}.${d.name}`;
+      if (!signalMap[sigPath]) {
+        const sig: ElaboratedSignal = {
+          path: sigPath,
+          name: d.name,
+          instancePath: instPath,
+          width: w,
+          signed: d.signed,
+          kind:
+            d.kind === 'event'
+              ? 'event'
+              : d.kind === 'real'
+                ? 'real'
+                : d.kind === 'wire'
+                  ? 'wire'
+                  : 'reg',
+          initExpr: d.initExpr,
+        };
+        signalMap[sigPath] = sig;
+        signals.push(sig);
+      }
+      if (!memberNames.includes(d.name)) memberNames.push(d.name);
+    }
+
+    interfaceMembersByInst.set(instPath, memberNames);
+
+    for (const a of iface.assigns) {
+      const reads = new Set<string>();
+      const writes = new Set<string>();
+      collectLValueTargets(a.lhs, writes, reads);
+      collectExprIds(a.rhs, reads);
+      const resolveIfPaths = (set: Set<string>): string[] => {
+        const out: string[] = [];
+        for (const n of set) {
+          const p = `${instPath}.${n}`;
+          if (signalMap[p]) out.push(p);
+        }
+        return out;
+      };
+      processes.push({
+        id: `${instPath}.${a.id}`,
+        instancePath: instPath,
+        label: `assign ${a.lhs.kind === 'id' ? a.lhs.name : 'if'}`,
+        kind: 'assign',
+        sensitivity: 'star',
+        reads: resolveIfPaths(reads),
+        writes: resolveIfPaths(writes),
+        astAssign: a,
+      });
+    }
+
+    const hierNode: HierarchyInstance = {
+      path: instPath,
+      instanceName: instName,
+      moduleName: iface.name,
+      parentPath,
+      children: [],
+      ports: elabPorts,
+      params: resolvedParams,
+    };
+    instances.push(hierNode);
+    instanceMap[instPath] = hierNode;
+    return hierNode;
+  };
 
   const elaborateInstance = (
     modName: string,
@@ -1003,8 +1187,17 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
 
     const elabPorts: ElaboratedPort[] = [];
     for (const port of mod.ports) {
-      const tInfo = resolveType(port.typeName, port.range, port.packedRanges, port.signed, 1);
       const sigPath = `${instPath}.${port.name}`;
+      if (port.interfaceName) {
+        elabPorts.push({
+          name: port.name,
+          direction: 'inout',
+          signalPath: sigPath,
+          width: 0,
+        });
+        continue;
+      }
+      const tInfo = resolveType(port.typeName, port.range, port.packedRanges, port.signed, 1);
       const kind =
         port.direction === 'input'
           ? 'port_in'
@@ -1064,7 +1257,15 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
         instancePath: instPath,
         width: tInfo.width,
         signed: tInfo.signed,
-        kind: memDepth ? 'mem' : d.kind === 'real' ? 'real' : d.kind === 'wire' ? 'wire' : 'reg',
+        kind: memDepth
+          ? 'mem'
+          : d.kind === 'event'
+            ? 'event'
+            : d.kind === 'real'
+              ? 'real'
+              : d.kind === 'wire'
+                ? 'wire'
+                : 'reg',
         packedDims: tInfo.packedDims,
         enumTypeName: tInfo.enumTypeName,
         enumLabels: tInfo.enumLabels,
@@ -1092,7 +1293,11 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
       const out: string[] = [];
       for (const n of names) {
         const p = `${instPath}.${n}`;
-        if (signalMap[p]) out.push(p);
+        if (signalMap[p]) {
+          out.push(p);
+        } else if (signalAliases[p]) {
+          out.push(signalAliases[p]);
+        }
       }
       return out;
     };
@@ -1151,9 +1356,11 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
               ? 'always_latch'
               : p.kind === 'initial'
                 ? 'initial'
-                : Array.isArray(p.sensitivity) && p.sensitivity.length > 0
-                  ? `always @(${p.sensitivity.map((s) => s.signal).join(', ')})`
-                  : 'always';
+                : p.kind === 'final'
+                  ? 'final'
+                  : Array.isArray(p.sensitivity) && p.sensitivity.length > 0
+                    ? `always @(${p.sensitivity.map((s) => s.signal).join(', ')})`
+                    : 'always';
 
       processes.push({
         id: `${instPath}.${p.id}`,
@@ -1167,12 +1374,58 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
       });
     }
 
-    // Submodule instantiations
+    // Pass 1: Interface instantiations (so interface signals exist before module ports bind to them)
+    const moduleInstList: InstAst[] = [];
     for (const childAst of allInstances) {
+      const ifaceDef = parsed.interfaces?.[childAst.moduleName];
+      if (!ifaceDef) {
+        moduleInstList.push(childAst);
+        continue;
+      }
+      const childPath = `${instPath}.${childAst.instanceName}`;
+      const childParamOverrides: Record<string, number> = {};
+      const nonLocalParams = ifaceDef.params.filter((p) => !p.isLocal);
+      childAst.paramOverrides.forEach((ov, idx) => {
+        const pName = ov.paramName ?? nonLocalParams[idx]?.name;
+        if (pName) childParamOverrides[pName] = evalConstExpr(ov.expr, consts);
+      });
+      const ifHier = elaborateInterfaceInstance(
+        ifaceDef,
+        childPath,
+        childAst.instanceName,
+        instPath,
+        childParamOverrides,
+      );
+      hierNode.children.push(childPath);
+
+      childAst.portConns.forEach((conn, idx) => {
+        const portDef = conn.portName
+          ? ifHier.ports.find((p) => p.name === conn.portName)
+          : ifHier.ports[idx];
+        if (!portDef) return;
+        portDef.connectedExpr = exprToLabel(conn.expr);
+        const parentIds = new Set<string>();
+        collectExprIds(conn.expr, parentIds);
+        const srcPaths = resolveLocalPaths(parentIds);
+        if (portDef.direction === 'input') {
+          portBindings.push({
+            direction: 'in',
+            srcInstancePath: instPath,
+            dstInstancePath: childPath,
+            srcExpr: conn.expr,
+            dstSignalPath: portDef.signalPath,
+            srcSignalPaths: srcPaths,
+          });
+        }
+      });
+    }
+
+    // Pass 2: Submodule instantiations
+    for (const childAst of moduleInstList) {
       const childMod = parsed.modules[childAst.moduleName];
       const childPath = `${instPath}.${childAst.instanceName}`;
 
-      // Resolve parameter overrides
+      // Resolve parameter overrides & pre-bind interface port aliases BEFORE elaborating child body
       const childParamOverrides: Record<string, number> = {};
       if (childMod) {
         const nonLocalParams = childMod.params.filter((p) => !p.isLocal);
@@ -1180,6 +1433,23 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
           const pName = ov.paramName ?? nonLocalParams[idx]?.name;
           if (pName) {
             childParamOverrides[pName] = evalConstExpr(ov.expr, consts);
+          }
+        });
+
+        childAst.portConns.forEach((conn, idx) => {
+          const portAst = conn.portName
+            ? childMod.ports.find((p) => p.name === conn.portName)
+            : childMod.ports[idx];
+          if (!portAst?.interfaceName || conn.expr.kind !== 'id') return;
+          const candidatePath = `${instPath}.${conn.expr.name}`;
+          const targetIfPath = interfaceMembersByInst.has(candidatePath)
+            ? candidatePath
+            : interfacePortTargets.get(candidatePath);
+          if (!targetIfPath) return;
+          interfacePortTargets.set(`${childPath}.${portAst.name}`, targetIfPath);
+          const members = interfaceMembersByInst.get(targetIfPath) ?? [];
+          for (const m of members) {
+            signalAliases[`${childPath}.${portAst.name}.${m}`] = `${targetIfPath}.${m}`;
           }
         });
       }
@@ -1201,6 +1471,11 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
           ? childHier.ports.find((p) => p.name === conn.portName)
           : childHier.ports[idx];
         if (!portDef) return;
+        const portAst = childMod?.ports.find((p) => p.name === portDef.name);
+        if (portAst?.interfaceName) {
+          portDef.connectedExpr = exprToLabel(conn.expr);
+          return;
+        }
 
         portDef.connectedExpr = exprToLabel(conn.expr);
         const parentIds = new Set<string>();
@@ -1272,6 +1547,7 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
     processes,
     portBindings,
     inoutAliases,
+    signalAliases,
     fsms,
     diagnostics,
   };

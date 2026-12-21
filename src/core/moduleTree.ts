@@ -38,7 +38,7 @@ function indexDeclarationsByFile(files: HdlSourceFile[]): {
   for (const file of files) {
     const stripped = file.content.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
 
-    const modRe = /\bmodule\s+([A-Za-z_]\w*)/g;
+    const modRe = /\b(?:module|interface)\s+([A-Za-z_]\w*)/g;
     let m: RegExpExecArray | null;
     let hasMod = false;
     while ((m = modRe.exec(stripped)) !== null) {
@@ -114,13 +114,14 @@ export function buildDigitalModuleTree(
     instanceName?: string,
   ): DigitalModuleTreeNode | null => {
     const mod = parsed.modules[modName];
-    if (!mod) return null;
+    const iface = parsed.interfaces?.[modName];
+    if (!mod && !iface) return null;
     reachable.add(modName);
 
     const owner = moduleToFile.get(modName);
     const children: DigitalModuleTreeNode[] = [];
 
-    if (!ancestors.has(modName)) {
+    if (mod && !ancestors.has(modName)) {
       const nextAnc = new Set(ancestors);
       nextAnc.add(modName);
       for (const inst of mod.instances) {

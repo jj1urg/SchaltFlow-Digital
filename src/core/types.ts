@@ -96,6 +96,8 @@ export interface PortAst {
   name: string;
   direction: 'input' | 'output' | 'inout';
   typeName?: string;
+  interfaceName?: string;
+  modportName?: string;
   signed: boolean;
   range?: RangeAst;
   packedRanges?: RangeAst[];
@@ -103,7 +105,7 @@ export interface PortAst {
 
 export interface DeclAst {
   name: string;
-  kind: 'logic' | 'reg' | 'wire' | 'int' | 'bit' | 'real';
+  kind: 'logic' | 'reg' | 'wire' | 'int' | 'bit' | 'real' | 'event';
   typeName?: string;
   signed: boolean;
   range?: RangeAst;
@@ -145,7 +147,7 @@ export interface SensitivityItem {
 
 export interface ProcessAst {
   id: string;
-  kind: 'always_ff' | 'always_comb' | 'always_latch' | 'always' | 'initial';
+  kind: 'always_ff' | 'always_comb' | 'always_latch' | 'always' | 'initial' | 'final';
   sensitivity: SensitivityItem[] | 'star' | 'none';
   body: StmtAst;
   line?: number;
@@ -181,6 +183,20 @@ export interface PackageAst {
   typedefs: TypedefAst[];
   params: ParamAst[];
   functions: FunctionAst[];
+}
+
+export interface ModportAst {
+  name: string;
+  members: { name: string; direction: 'input' | 'output' | 'inout' }[];
+}
+
+export interface InterfaceAst {
+  name: string;
+  params: ParamAst[];
+  ports: PortAst[];
+  decls: DeclAst[];
+  assigns: AssignAst[];
+  modports: Record<string, ModportAst>;
 }
 
 export type GenerateBodyItem =
@@ -224,6 +240,7 @@ export interface ModuleAst {
 
 export interface ParsedDesign {
   packages: Record<string, PackageAst>;
+  interfaces: Record<string, InterfaceAst>;
   globalTypedefs: Record<string, TypedefAst>;
   modules: Record<string, ModuleAst>;
   moduleOrder: string[];
@@ -261,6 +278,10 @@ export type StmtAst =
   | { kind: 'do_while'; body: StmtAst; cond: ExprAst }
   | { kind: 'for'; init?: StmtAst; cond?: ExprAst; step?: StmtAst; body: StmtAst }
   | { kind: 'fork'; mode: 'join' | 'join_any' | 'join_none'; stmts: StmtAst[] }
+  | { kind: 'wait'; cond: ExprAst; stmt?: StmtAst }
+  | { kind: 'wait_fork' }
+  | { kind: 'disable_fork' }
+  | { kind: 'trigger_event'; name: string }
   | { kind: 'break' }
   | { kind: 'continue' }
   | { kind: 'return'; expr?: ExprAst }
@@ -283,6 +304,10 @@ export type StmtAst =
       args: ExprAst[];
     };
 
+export type InsideItemAst =
+  | { kind: 'val'; expr: ExprAst }
+  | { kind: 'range'; lo: ExprAst; hi: ExprAst };
+
 // --- Expressions ---
 export type ExprAst =
   | { kind: 'lit'; raw: string }
@@ -302,6 +327,7 @@ export type ExprAst =
   | { kind: 'rep'; count: ExprAst; items: ExprAst[] }
   | { kind: 'unary'; op: string; arg: ExprAst }
   | { kind: 'binary'; op: string; left: ExprAst; right: ExprAst }
+  | { kind: 'inside'; expr: ExprAst; items: InsideItemAst[] }
   | { kind: 'ternary'; cond: ExprAst; thenExpr: ExprAst; elseExpr: ExprAst };
 
 // --- Elaborated Design (for Simulator + 3-View Visualizer) ---
@@ -338,7 +364,7 @@ export interface ElaboratedSignal {
   instancePath: string;
   width: number;
   signed: boolean;
-  kind: 'port_in' | 'port_out' | 'port_inout' | 'reg' | 'wire' | 'mem' | 'real';
+  kind: 'port_in' | 'port_out' | 'port_inout' | 'reg' | 'wire' | 'mem' | 'real' | 'event';
   enumTypeName?: string;
   /** Map of canonical binary string -> enum member label */
   enumLabels?: Record<string, string>;
@@ -355,7 +381,7 @@ export interface ElaboratedProcess {
   id: string;
   instancePath: string;
   label: string;
-  kind: 'always_ff' | 'always_comb' | 'always_latch' | 'always' | 'initial' | 'assign';
+  kind: 'always_ff' | 'always_comb' | 'always_latch' | 'always' | 'initial' | 'final' | 'assign';
   sensitivity: SensitivityItem[] | 'star' | 'none';
   reads: string[];
   writes: string[];
@@ -415,6 +441,8 @@ export interface ElaboratedDesign {
   portBindings: PortBinding[];
   /** Maps inout port signal paths to their shared canonical parent net path */
   inoutAliases: Record<string, string>;
+  /** Maps interface port member paths to their canonical interface instance signal paths */
+  signalAliases: Record<string, string>;
   fsms: FsmGraph[];
   diagnostics: Diagnostic[];
 }

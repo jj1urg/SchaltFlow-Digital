@@ -9,8 +9,11 @@ import type {
   GenerateBodyItem,
   GenerateItemAst,
   HdlSourceFile,
+  InsideItemAst,
   InstAst,
+  InterfaceAst,
   LValueAst,
+  ModportAst,
   ModuleAst,
   PackageAst,
   ParamAst,
@@ -43,8 +46,111 @@ const PRIMITIVE_TYPES = new Set([
   'integer',
   'real',
   'realtime',
+  'event',
 ]);
 const DIR_KEYWORDS = new Set(['input', 'output', 'inout']);
+
+interface MacroDef {
+  params?: string[];
+  body: string;
+}
+
+function splitMacroArgs(raw: string): string[] {
+  const args: string[] = [];
+  let depth = 0;
+  let inStr = false;
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"' && raw[i - 1] !== '\\') {
+      inStr = !inStr;
+      continue;
+    }
+    if (inStr) continue;
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      args.push(raw.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail.length > 0 || args.length > 0) args.push(tail);
+  return args;
+}
+
+function expandMacrosInLine(line: string, defines: Map<string, MacroDef>): string {
+  let cur = line;
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    let out = '';
+    let i = 0;
+    while (i < cur.length) {
+      if (cur[i] === '"') {
+        out += cur[i++];
+        while (i < cur.length && cur[i] !== '"') {
+          if (cur[i] === '\\' && i + 1 < cur.length) {
+            out += cur[i] + cur[i + 1];
+            i += 2;
+          } else {
+            out += cur[i++];
+          }
+        }
+        if (i < cur.length) out += cur[i++];
+        continue;
+      }
+      if (cur[i] === '`') {
+        const m = cur.slice(i + 1).match(/^([A-Za-z_]\w*)/);
+        if (m) {
+          const name = m[1];
+          const def = defines.get(name);
+          if (def) {
+            const afterName = i + 1 + name.length;
+            if (def.params) {
+              let p = afterName;
+              while (p < cur.length && /\s/.test(cur[p])) p++;
+              if (cur[p] === '(') {
+                let depth = 1;
+                let q = p + 1;
+                let inStr = false;
+                while (q < cur.length && depth > 0) {
+                  const c = cur[q];
+                  if (c === '"' && cur[q - 1] !== '\\') inStr = !inStr;
+                  else if (!inStr) {
+                    if (c === '(') depth++;
+                    else if (c === ')') depth--;
+                  }
+                  q++;
+                }
+                if (depth === 0) {
+                  const argVals = splitMacroArgs(cur.slice(p + 1, q - 1));
+                  let body = def.body;
+                  def.params.forEach((paramName, idx) => {
+                    const replacement = argVals[idx] ?? '';
+                    body = body.replace(new RegExp(`\\b${paramName}\\b`, 'g'), replacement);
+                  });
+                  out += body;
+                  i = q;
+                  changed = true;
+                  continue;
+                }
+              }
+            } else {
+              out += def.body;
+              i = afterName;
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+      out += cur[i++];
+    }
+    cur = out;
+    if (!changed) break;
+  }
+  return cur;
+}
 
 function stripCommentsPreserveLines(src: string): string {
   let out = '';
@@ -89,7 +195,7 @@ function stripCommentsPreserveLines(src: string): string {
 function preprocessSingleFile(
   file: HdlSourceFile,
   fileByName: Map<string, HdlSourceFile>,
-  defines: Map<string, string>,
+  defines: Map<string, MacroDef>,
   diagnostics: Diagnostic[],
   includeStack: Set<string>,
 ): { text: string; file: string }[] {
@@ -106,53 +212,96 @@ function preprocessSingleFile(
   const lines = cleaned.split(/\r?\n/);
   const chunks: { text: string; file: string }[] = [];
   let buf: string[] = [];
-  const condStack: boolean[] = [];
+  const condStack: { active: boolean; matched: boolean; parentActive: boolean }[] = [];
 
-  const isActive = () => condStack.every(Boolean);
+  const isActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-    const rawLine = lines[lineIdx];
+    let rawLine = lines[lineIdx];
+    let continuationBlanks = 0;
+    while (rawLine.trimEnd().endsWith('\\') && lineIdx + 1 < lines.length) {
+      rawLine = `${rawLine.trimEnd().slice(0, -1)} ${lines[++lineIdx]}`;
+      continuationBlanks++;
+    }
     const trimmed = rawLine.trim();
 
     if (trimmed.startsWith('`ifdef ')) {
+      const parentActive = isActive();
       const name = trimmed.slice(7).trim().split(/\s+/)[0];
-      condStack.push(defines.has(name));
+      const cond = defines.has(name);
+      condStack.push({ active: parentActive && cond, matched: cond, parentActive });
       buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
       continue;
     }
     if (trimmed.startsWith('`ifndef ')) {
+      const parentActive = isActive();
       const name = trimmed.slice(8).trim().split(/\s+/)[0];
-      condStack.push(!defines.has(name));
+      const cond = !defines.has(name);
+      condStack.push({ active: parentActive && cond, matched: cond, parentActive });
       buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
+      continue;
+    }
+    if (trimmed.startsWith('`elsif ')) {
+      if (condStack.length > 0) {
+        const top = condStack[condStack.length - 1];
+        const name = trimmed.slice(7).trim().split(/\s+/)[0];
+        const cond = !top.matched && defines.has(name);
+        top.active = top.parentActive && cond;
+        if (cond) top.matched = true;
+      }
+      buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
       continue;
     }
     if (trimmed === '`else') {
       if (condStack.length > 0) {
-        condStack[condStack.length - 1] = !condStack[condStack.length - 1];
+        const top = condStack[condStack.length - 1];
+        top.active = top.parentActive && !top.matched;
+        top.matched = true;
       }
       buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
       continue;
     }
     if (trimmed === '`endif') {
       condStack.pop();
       buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
       continue;
     }
 
     if (!isActive()) {
       buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
       continue;
     }
 
     if (trimmed.startsWith('`timescale') || trimmed.startsWith('`default_nettype')) {
       buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
+      continue;
+    }
+
+    // Function-like macro: `define NAME(a, b) body (no space between NAME and '(')
+    const fnDefMatch = trimmed.match(/^`define\s+([A-Za-z_]\w*)\(([^)]*)\)(.*)$/);
+    if (fnDefMatch) {
+      const params = fnDefMatch[2]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      defines.set(fnDefMatch[1], { params, body: (fnDefMatch[3] ?? '').trim() });
+      buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
       continue;
     }
 
     const defMatch = trimmed.match(/^`define\s+([A-Za-z_]\w*)(?:\s+(.*))?$/);
     if (defMatch) {
-      defines.set(defMatch[1], (defMatch[2] ?? '1').trim());
+      defines.set(defMatch[1], { body: (defMatch[2] ?? '1').trim() });
       buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
       continue;
     }
 
@@ -160,6 +309,7 @@ function preprocessSingleFile(
     if (undefMatch) {
       defines.delete(undefMatch[1]);
       buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
       continue;
     }
 
@@ -186,11 +336,8 @@ function preprocessSingleFile(
       continue;
     }
 
-    // Macro substitution `MACRO
-    const expanded = rawLine.replace(/`([A-Za-z_]\w*)/g, (m, name: string) => {
-      return defines.has(name) ? (defines.get(name) ?? '') : m;
-    });
-    buf.push(expanded);
+    buf.push(expandMacrosInLine(rawLine, defines));
+    for (let k = 0; k < continuationBlanks; k++) buf.push('');
   }
 
   if (buf.length > 0) {
@@ -341,6 +488,7 @@ class SvParser {
   private pos = 0;
   private diagnostics: Diagnostic[];
   private knownTypedefs = new Set<string>();
+  private knownInterfaces = new Set<string>();
   private nextProcUid = 1;
 
   constructor(tokens: Token[], diagnostics: Diagnostic[]) {
@@ -381,6 +529,7 @@ class SvParser {
 
   parseDesign(): ParsedDesign {
     const packages: Record<string, PackageAst> = {};
+    const interfaces: Record<string, InterfaceAst> = {};
     const globalTypedefs: Record<string, TypedefAst> = {};
     const modules: Record<string, ModuleAst> = {};
     const moduleOrder: string[] = [];
@@ -390,6 +539,12 @@ class SvParser {
       if (tok.value === 'package') {
         const pkg = this.parsePackage();
         if (pkg) packages[pkg.name] = pkg;
+      } else if (tok.value === 'interface') {
+        const iface = this.parseInterface();
+        if (iface) {
+          interfaces[iface.name] = iface;
+          this.knownInterfaces.add(iface.name);
+        }
       } else if (tok.value === 'typedef') {
         const td = this.parseTypedef();
         if (td) {
@@ -409,7 +564,116 @@ class SvParser {
       }
     }
 
-    return { packages, globalTypedefs, modules, moduleOrder, diagnostics: this.diagnostics };
+    return {
+      packages,
+      interfaces,
+      globalTypedefs,
+      modules,
+      moduleOrder,
+      diagnostics: this.diagnostics,
+    };
+  }
+
+  private parseInterface(): InterfaceAst | null {
+    this.expect('interface');
+    const name = this.next().value;
+    const params: ParamAst[] = [];
+    const ports: PortAst[] = [];
+    const decls: DeclAst[] = [];
+    const assigns: AssignAst[] = [];
+    const modports: Record<string, ModportAst> = {};
+
+    if (this.match('#')) {
+      this.expect('(', 'interface parameters');
+      while (this.peek().type !== 'eof' && this.peek().value !== ')') {
+        params.push(...this.parseParamDecls(false, false));
+        this.match(',');
+      }
+      this.expect(')', 'interface parameters');
+    }
+
+    if (this.match('(')) {
+      let lastDir: 'input' | 'output' | 'inout' = 'input';
+      let lastTypeName: string | undefined;
+      let lastSigned = false;
+      let lastPackedRanges: RangeAst[] | undefined;
+
+      while (this.peek().type !== 'eof' && this.peek().value !== ')') {
+        if (DIR_KEYWORDS.has(this.peek().value)) {
+          lastDir = this.next().value as 'input' | 'output' | 'inout';
+          lastTypeName = undefined;
+          lastSigned = false;
+          lastPackedRanges = undefined;
+        }
+        if (PRIMITIVE_TYPES.has(this.peek().value)) {
+          const k = this.next().value;
+          lastTypeName = undefined;
+          if (k === 'int' || k === 'integer') lastSigned = true;
+        } else if (this.knownTypedefs.has(this.peek().value)) {
+          lastTypeName = this.next().value;
+        }
+        if (this.match('signed')) lastSigned = true;
+        if (this.match('unsigned')) lastSigned = false;
+        if (this.peek().value === '[') {
+          const ranges: RangeAst[] = [];
+          while (this.peek().value === '[') ranges.push(this.parseRange());
+          lastPackedRanges = ranges;
+        }
+        const portName = this.next().value;
+        ports.push({
+          name: portName,
+          direction: lastDir,
+          typeName: lastTypeName,
+          signed: lastSigned,
+          range: lastPackedRanges?.[0],
+          packedRanges: lastPackedRanges,
+        });
+        if (!this.match(',')) break;
+      }
+      this.expect(')', 'interface ports');
+    }
+    this.expect(';', 'interface header');
+
+    while (this.peek().type !== 'eof' && this.peek().value !== 'endinterface') {
+      const tok = this.peek();
+      if (tok.value === 'parameter' || tok.value === 'localparam') {
+        params.push(...this.parseParamDecls(tok.value === 'localparam', true));
+      } else if (tok.value === 'modport') {
+        this.next();
+        const mpName = this.next().value;
+        const members: { name: string; direction: 'input' | 'output' | 'inout' }[] = [];
+        this.expect('(', 'modport');
+        let curDir: 'input' | 'output' | 'inout' = 'input';
+        while (this.peek().type !== 'eof' && this.peek().value !== ')') {
+          if (DIR_KEYWORDS.has(this.peek().value)) {
+            curDir = this.next().value as 'input' | 'output' | 'inout';
+          }
+          const mName = this.next().value;
+          if (mName && mName !== ',' && mName !== ')') {
+            members.push({ name: mName, direction: curDir });
+          }
+          if (!this.match(',')) break;
+        }
+        this.expect(')', 'modport');
+        this.expect(';', 'modport');
+        modports[mpName] = { name: mpName, members };
+      } else if (tok.value === 'assign') {
+        const line = tok.line;
+        this.next();
+        const lhs = this.parseLValue();
+        this.expect('=', 'assign');
+        const rhs = this.parseExpr();
+        this.expect(';', 'assign');
+        assigns.push({ id: `assign_${this.nextProcUid++}`, lhs, rhs, line });
+      } else if (PRIMITIVE_TYPES.has(tok.value) || this.knownTypedefs.has(tok.value)) {
+        decls.push(...this.parseVarDecls());
+      } else {
+        this.next();
+      }
+    }
+    this.match('endinterface');
+    if (this.match(':')) this.next();
+    return { name, params, ports, decls, assigns, modports };
   }
 
   private skipUntil(stopVal: string) {
@@ -662,6 +926,31 @@ class SvParser {
           lastPackedRanges = undefined;
         }
 
+        // Interface port: `axis_if.master m_axis` or `axis_if bus`
+        if (
+          dir === null &&
+          this.peek().type === 'id' &&
+          !PRIMITIVE_TYPES.has(this.peek().value) &&
+          (this.peek(1).value === '.' ||
+            (this.knownInterfaces.has(this.peek().value) && this.peek(1).type === 'id'))
+        ) {
+          const ifaceName = this.next().value;
+          let modportName: string | undefined;
+          if (this.match('.')) {
+            modportName = this.next().value;
+          }
+          const portName = this.next().value;
+          ports.push({
+            name: portName,
+            direction: 'inout',
+            interfaceName: ifaceName,
+            modportName,
+            signed: false,
+          });
+          if (!this.match(',')) break;
+          continue;
+        }
+
         if (PRIMITIVE_TYPES.has(this.peek().value)) {
           const k = this.next().value;
           lastTypeName = undefined;
@@ -777,7 +1066,8 @@ class SvParser {
         tok.value === 'always_comb' ||
         tok.value === 'always_latch' ||
         tok.value === 'always' ||
-        tok.value === 'initial'
+        tok.value === 'initial' ||
+        tok.value === 'final'
       ) {
         processes.push(this.parseProcess());
       } else if (PRIMITIVE_TYPES.has(tok.value) || this.knownTypedefs.has(tok.value)) {
@@ -1262,7 +1552,10 @@ class SvParser {
         let edge: SensitivityItem['edge'] = 'any';
         if (this.match('posedge')) edge = 'posedge';
         else if (this.match('negedge')) edge = 'negedge';
-        const sig = this.next().value;
+        let sig = this.next().value;
+        while (this.match('.')) {
+          sig += `.${this.next().value}`;
+        }
         items.push({ edge, signal: sig });
         if (this.match('or') || this.match(',')) continue;
         break;
@@ -1270,7 +1563,10 @@ class SvParser {
       this.expect(')', 'sensitivity list');
       return items;
     }
-    const sig = this.next().value;
+    let sig = this.next().value;
+    while (this.match('.')) {
+      sig += `.${this.next().value}`;
+    }
     return [{ edge: 'any', signal: sig }];
   }
 
@@ -1279,6 +1575,42 @@ class SvParser {
 
     if (tok.value === ';') {
       this.next();
+      return { kind: 'empty' };
+    }
+
+    if (tok.value === '->') {
+      this.next();
+      let name = this.next().value;
+      while (this.match('.')) {
+        name += `.${this.next().value}`;
+      }
+      this.expect(';', 'event trigger');
+      return { kind: 'trigger_event', name };
+    }
+
+    if (tok.value === 'wait') {
+      this.next();
+      if (this.match('fork')) {
+        this.expect(';', 'wait fork');
+        return { kind: 'wait_fork' };
+      }
+      this.expect('(', 'wait');
+      const cond = this.parseExpr();
+      this.expect(')', 'wait');
+      if (this.match(';')) {
+        return { kind: 'wait', cond };
+      }
+      const stmt = this.parseStmt();
+      return { kind: 'wait', cond, stmt };
+    }
+
+    if (tok.value === 'disable') {
+      this.next();
+      if (this.match('fork')) {
+        this.expect(';', 'disable fork');
+        return { kind: 'disable_fork' };
+      }
+      this.skipUntil(';');
       return { kind: 'empty' };
     }
 
@@ -1726,8 +2058,28 @@ class SvParser {
       this.peek().value === '<' ||
       this.peek().value === '<=' ||
       this.peek().value === '>' ||
-      this.peek().value === '>='
+      this.peek().value === '>=' ||
+      this.peek().value === 'inside'
     ) {
+      if (this.match('inside')) {
+        this.expect('{', 'inside');
+        const items: InsideItemAst[] = [];
+        while (this.peek().type !== 'eof' && this.peek().value !== '}') {
+          if (this.match('[')) {
+            const lo = this.parseExpr();
+            this.expect(':', 'inside range');
+            const hi = this.parseExpr();
+            this.expect(']', 'inside range');
+            items.push({ kind: 'range', lo, hi });
+          } else {
+            items.push({ kind: 'val', expr: this.parseExpr() });
+          }
+          if (!this.match(',')) break;
+        }
+        this.expect('}', 'inside');
+        left = { kind: 'inside', expr: left, items };
+        continue;
+      }
       const op = this.next().value;
       left = { kind: 'binary', op, left, right: this.parseShift() };
     }
@@ -1936,13 +2288,13 @@ export function parseHdlProject(files: HdlSourceFile[]): ParsedDesign {
   for (const f of files) {
     fileByName.set(f.name, f);
   }
-  const defines = new Map<string, string>();
+  const defines = new Map<string, MacroDef>();
   const allChunks: { text: string; file: string }[] = [];
 
-  // Process packages/headers first so typedef names are known when parsing modules
+  // Process packages/interfaces/headers first so typedef & interface names are known when parsing modules
   const ordered = [...files].sort((a, b) => {
-    const aPkg = /\bpackage\b/.test(a.content) || a.name.endsWith('.svh') ? 0 : 1;
-    const bPkg = /\bpackage\b/.test(b.content) || b.name.endsWith('.svh') ? 0 : 1;
+    const aPkg = /\b(package|interface)\b/.test(a.content) || a.name.endsWith('.svh') ? 0 : 1;
+    const bPkg = /\b(package|interface)\b/.test(b.content) || b.name.endsWith('.svh') ? 0 : 1;
     return aPkg - bPkg;
   });
 
@@ -1951,8 +2303,8 @@ export function parseHdlProject(files: HdlSourceFile[]): ParsedDesign {
     if (/\.(hex|mem|bin|txt)$/i.test(f.name)) {
       continue;
     }
-    // Skip .svh files at top-level if they are only meant for `include; if they contain module/package, include them
-    if (f.name.endsWith('.svh') && !/\b(module|package|typedef)\b/.test(f.content)) {
+    // Skip .svh files at top-level if they are only meant for `include; if they contain module/package/interface, include them
+    if (f.name.endsWith('.svh') && !/\b(module|package|interface|typedef)\b/.test(f.content)) {
       continue;
     }
     allChunks.push(...preprocessSingleFile(f, fileByName, defines, diagnostics, new Set()));

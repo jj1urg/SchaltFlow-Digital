@@ -45,6 +45,9 @@ import type {
 type SuspendRequest =
   | { kind: 'delay'; dt: number }
   | { kind: 'wait_edge'; instancePath: string; triggers: SensitivityItem[] }
+  | { kind: 'wait_cond'; cond: ExprAst; instPath: string; procId: string }
+  | { kind: 'wait_fork' }
+  | { kind: 'disable_fork' }
   | {
       kind: 'fork';
       mode: 'join' | 'join_any' | 'join_none';
@@ -65,6 +68,11 @@ interface CoroutineThread {
   proc: ElaboratedProcess;
   gen: Generator<SuspendRequest, unknown, void>;
   waitingTriggers?: { instancePath: string; triggers: SensitivityItem[] };
+  waitingCond?: { cond: ExprAst; instPath: string; procId: string };
+  waitingForForkChildren?: boolean;
+  parentThread?: CoroutineThread;
+  activeChildren?: Set<CoroutineThread>;
+  cancelled?: boolean;
   forkGroup?: ForkGroup;
 }
 
@@ -119,7 +127,8 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
   }
 
   const diagnostics: Diagnostic[] = [...elab.diagnostics];
-  const resolveNet = (sigPath: string): string => elab.inoutAliases[sigPath] ?? sigPath;
+  const resolveNet = (sigPath: string): string =>
+    elab.inoutAliases[sigPath] ?? elab.signalAliases?.[sigPath] ?? sigPath;
   const aliasesByCanon = new Map<string, string[]>();
   for (const [alias, canon] of Object.entries(elab.inoutAliases)) {
     let list = aliasesByCanon.get(canon);
@@ -173,6 +182,8 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
     } else if (sig.kind === 'real') {
       realState.set(sig.path, 0);
       simState.set(sig.path, vecZero(32, true));
+    } else if (sig.kind === 'event') {
+      simState.set(sig.path, vecZero(1, false));
     } else if (multiDriverNets.has(resolveNet(sig.path))) {
       simState.set(sig.path, vecHighZ(sig.width, sig.signed));
     } else if (sig.kind === 'reg') {
@@ -551,6 +562,25 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
           evalExpr(expr.left, instPath, procId),
           evalExpr(expr.right, instPath, procId),
         );
+      case 'inside': {
+        const lhs = evalExpr(expr.expr, instPath, procId);
+        const lhsInt = vecToInt(lhs);
+        for (const item of expr.items) {
+          if (item.kind === 'val') {
+            const rhs = evalExpr(item.expr, instPath, procId);
+            if (vecCaseMatch(lhs, rhs, 'casez')) return vecFromBits('1');
+          } else {
+            const loInt = vecToInt(evalExpr(item.lo, instPath, procId));
+            const hiInt = vecToInt(evalExpr(item.hi, instPath, procId));
+            if (lhsInt !== null && loInt !== null && hiInt !== null) {
+              const minB = Math.min(loInt, hiInt);
+              const maxB = Math.max(loInt, hiInt);
+              if (lhsInt >= minB && lhsInt <= maxB) return vecFromBits('1');
+            }
+          }
+        }
+        return vecFromBits('0');
+      }
       case 'ternary': {
         const cond = evalExpr(expr.cond, instPath, procId);
         return isTruthy(cond)
@@ -677,6 +707,7 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
   const activeBindings = new Set<PortBinding>();
   const activeThreads: CoroutineThread[] = [];
   const waitingThreads = new Set<CoroutineThread>();
+  const waitingCondThreads = new Set<CoroutineThread>();
   const nbaQueue: PendingNba[] = [];
   const futureQueue: ScheduledWakeup[] = [];
   const postponedStrobes: { args: ExprAst[]; instPath: string; procId: string }[] = [];
@@ -737,6 +768,10 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
 
     // Wake any coroutine waiting on `@(posedge/negedge sig)`
     for (const wt of Array.from(waitingThreads)) {
+      if (wt.cancelled) {
+        waitingThreads.delete(wt);
+        continue;
+      }
       if (!wt.waitingTriggers) continue;
       const matched = wt.waitingTriggers.triggers.some((tr) => {
         const p = resolveNet(`${wt.waitingTriggers!.instancePath}.${tr.signal}`);
@@ -751,6 +786,57 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
         activeThreads.push(wt);
       }
     }
+
+    // Wake any coroutine waiting on `wait (cond)`
+    for (const wt of Array.from(waitingCondThreads)) {
+      if (wt.cancelled) {
+        waitingCondThreads.delete(wt);
+        continue;
+      }
+      if (!wt.waitingCond) continue;
+      if (isTruthy(evalExpr(wt.waitingCond.cond, wt.waitingCond.instPath, wt.waitingCond.procId))) {
+        waitingCondThreads.delete(wt);
+        wt.waitingCond = undefined;
+        activeThreads.push(wt);
+      }
+    }
+  };
+
+  const triggerNamedEvent = (evPath: string) => {
+    const eList = edgeDeps.get(evPath);
+    if (eList) {
+      for (const item of eList) {
+        if (item.edge === 'any') activeProcs.add(item.proc);
+      }
+    }
+    for (const wt of Array.from(waitingThreads)) {
+      if (wt.cancelled) {
+        waitingThreads.delete(wt);
+        continue;
+      }
+      if (!wt.waitingTriggers) continue;
+      const matched = wt.waitingTriggers.triggers.some(
+        (tr) => resolveNet(`${wt.waitingTriggers!.instancePath}.${tr.signal}`) === evPath,
+      );
+      if (matched) {
+        waitingThreads.delete(wt);
+        wt.waitingTriggers = undefined;
+        activeThreads.push(wt);
+      }
+    }
+  };
+
+  const cancelThreadSubtree = (parent: CoroutineThread) => {
+    if (!parent.activeChildren) return;
+    for (const child of Array.from(parent.activeChildren)) {
+      child.cancelled = true;
+      waitingThreads.delete(child);
+      waitingCondThreads.delete(child);
+      child.waitingTriggers = undefined;
+      child.waitingCond = undefined;
+      cancelThreadSubtree(child);
+    }
+    parent.activeChildren.clear();
   };
 
   const commitWrite = (
@@ -814,17 +900,48 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
     }
 
     if (lv.kind === 'member') {
-      const sigPath = `${instPath}.${lv.target}`;
+      const sigPath = resolveNet(`${instPath}.${lv.target}`);
       const sig = elab.signalMap[sigPath];
       const field = sig?.structFields?.find((f) => f.name === lv.field);
       const cur = simState.get(sigPath);
-      if (!sig || !field || !cur) return;
-      const updated = setSliceVec(cur, field.msb, field.lsb, val);
+      if (sig && field && cur) {
+        const updated = setSliceVec(cur, field.msb, field.lsb, val);
+        if (blocking) {
+          simState.set(sigPath, updated);
+          mirrorAliases(sigPath, updated);
+          triggerSignalChange(sigPath, cur.bits, updated.bits);
+        } else {
+          nbaQueue.push({ signalPath: sigPath, value: updated });
+        }
+        return;
+      }
+      // Interface port or child instance member write (e.g., `m_axis.valid <= 1'b1;`)
+      const rawMember = `${instPath}.${lv.target}.${lv.field}`;
+      const memberPath = resolveNet(rawMember);
+      const memberSig = elab.signalMap[memberPath];
+      if (!memberSig) return;
+      const nextVal = resizeVec(val, memberSig.width, memberSig.signed);
+      if (multiDriverNets.has(memberPath) && blocking) {
+        const drivers = netDrivers.get(memberPath)!;
+        drivers.set(procId ?? rawMember, nextVal);
+        const resolved = resolveLogicVecs(
+          Array.from(drivers.values()),
+          memberSig.width,
+          memberSig.signed,
+        );
+        const old = simState.get(memberPath)!;
+        simState.set(memberPath, resolved);
+        mirrorAliases(memberPath, resolved);
+        triggerSignalChange(memberPath, old.bits, resolved.bits);
+        return;
+      }
       if (blocking) {
-        simState.set(sigPath, updated);
-        triggerSignalChange(sigPath, cur.bits, updated.bits);
+        const old = simState.get(memberPath)!;
+        simState.set(memberPath, nextVal);
+        mirrorAliases(memberPath, nextVal);
+        triggerSignalChange(memberPath, old.bits, nextVal.bits);
       } else {
-        nbaQueue.push({ signalPath: sigPath, value: updated });
+        nbaQueue.push({ signalPath: memberPath, value: nextVal });
       }
       return;
     }
@@ -1002,6 +1119,9 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
           kind: 'return',
           value: stmt.expr ? evalExpr(stmt.expr, instPath, procId) : undefined,
         };
+      case 'trigger_event':
+        triggerNamedEvent(resolveNet(`${instPath}.${stmt.name}`));
+        return NONE_CTRL;
       case 'block': {
         for (const s of stmt.stmts) {
           const c = execStmtSync(s, instPath, procId);
@@ -1192,6 +1312,9 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
           kind: 'return',
           value: stmt.expr ? evalExpr(stmt.expr, instPath, procId) : undefined,
         };
+      case 'trigger_event':
+        triggerNamedEvent(resolveNet(`${instPath}.${stmt.name}`));
+        return NONE_CTRL;
       case 'block': {
         for (const s of stmt.stmts) {
           const c = yield* execStmtGen(s, instPath, procId);
@@ -1218,6 +1341,21 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
       case 'event': {
         yield { kind: 'wait_edge', instancePath: instPath, triggers: stmt.triggers };
         if (stmt.stmt) return yield* execStmtGen(stmt.stmt, instPath, procId);
+        return NONE_CTRL;
+      }
+      case 'wait': {
+        if (!isTruthy(evalExpr(stmt.cond, instPath, procId))) {
+          yield { kind: 'wait_cond', cond: stmt.cond, instPath, procId };
+        }
+        if (stmt.stmt) return yield* execStmtGen(stmt.stmt, instPath, procId);
+        return NONE_CTRL;
+      }
+      case 'wait_fork': {
+        yield { kind: 'wait_fork' };
+        return NONE_CTRL;
+      }
+      case 'disable_fork': {
+        yield { kind: 'disable_fork' };
         return NONE_CTRL;
       }
       case 'assign': {
@@ -1531,14 +1669,27 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
 
       if (activeThreads.length > 0) {
         const th = activeThreads.shift()!;
+        if (th.cancelled) continue;
         eventsProcessed++;
         recordProcessHit(currentTime, th.proc.id);
         const step = th.gen.next();
         if (step.done) {
+          if (th.parentThread?.activeChildren) {
+            th.parentThread.activeChildren.delete(th);
+            if (
+              th.parentThread.waitingForForkChildren &&
+              th.parentThread.activeChildren.size === 0 &&
+              !th.parentThread.cancelled
+            ) {
+              th.parentThread.waitingForForkChildren = false;
+              activeThreads.push(th.parentThread);
+            }
+          }
           if (th.forkGroup) {
             th.forkGroup.remaining--;
             if (
               !th.forkGroup.parentWoken &&
+              !th.forkGroup.parent.cancelled &&
               (th.forkGroup.mode === 'join_any' || th.forkGroup.remaining === 0)
             ) {
               th.forkGroup.parentWoken = true;
@@ -1556,10 +1707,27 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
           } else if (req.kind === 'wait_edge') {
             th.waitingTriggers = { instancePath: req.instancePath, triggers: req.triggers };
             waitingThreads.add(th);
+          } else if (req.kind === 'wait_cond') {
+            if (isTruthy(evalExpr(req.cond, req.instPath, req.procId))) {
+              activeThreads.push(th);
+            } else {
+              th.waitingCond = { cond: req.cond, instPath: req.instPath, procId: req.procId };
+              waitingCondThreads.add(th);
+            }
+          } else if (req.kind === 'wait_fork') {
+            if (!th.activeChildren || th.activeChildren.size === 0) {
+              activeThreads.push(th);
+            } else {
+              th.waitingForForkChildren = true;
+            }
+          } else if (req.kind === 'disable_fork') {
+            cancelThreadSubtree(th);
+            activeThreads.push(th);
           } else if (req.kind === 'fork') {
             if (req.stmts.length === 0) {
               activeThreads.push(th);
             } else {
+              if (!th.activeChildren) th.activeChildren = new Set();
               const group: ForkGroup = {
                 mode: req.mode,
                 remaining: req.stmts.length,
@@ -1570,11 +1738,14 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
                 activeThreads.push(th);
               }
               for (const childStmt of req.stmts) {
-                activeThreads.push({
+                const childThread: CoroutineThread = {
                   proc: th.proc,
                   gen: execStmtGen(childStmt, req.instPath, req.procId),
+                  parentThread: th,
                   forkGroup: group,
-                });
+                };
+                th.activeChildren.add(childThread);
+                activeThreads.push(childThread);
               }
             }
           } else if (req.kind === 'finish') {
@@ -1661,12 +1832,24 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
 
     // Advance simulation clock to next scheduled event timestamp
     futureQueue.sort((a, b) => a.time - b.time || a.seq - b.seq);
+    while (futureQueue.length > 0 && futureQueue[0].thread.cancelled) {
+      futureQueue.shift();
+    }
+    if (futureQueue.length === 0) break;
     const nextTime = futureQueue[0].time;
     if (nextTime > maxTime) break;
     currentTime = nextTime;
     while (futureQueue.length > 0 && futureQueue[0].time === currentTime) {
       const woken = futureQueue.shift()!;
-      activeThreads.push(woken.thread);
+      if (!woken.thread.cancelled) activeThreads.push(woken.thread);
+    }
+  }
+
+  // Execute IEEE 1800 `final` blocks synchronously at end of simulation
+  for (const proc of elab.processes) {
+    if (proc.kind === 'final' && proc.astProcess) {
+      recordProcessHit(currentTime, proc.id);
+      execStmtSync(proc.astProcess.body, proc.instancePath, proc.id);
     }
   }
 

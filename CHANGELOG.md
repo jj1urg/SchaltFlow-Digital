@@ -3,6 +3,16 @@
 All notable changes to **SchaltFlow Digital** are documented in this file.
 Versioning follows `vX.Y-rZ.W` (see [`docs/versioning.md`](./docs/versioning.md)).
 
+## [v0.3-r0.0] - 2026-12-21
+
+### Added
+
+- **SystemVerilog / Verilog Batch 3 Language & Verification Support** (`src/core/{types,parser,elaborator,simulator,moduleTree}.ts`, `src/components/CodePanel.tsx`, `tests/batch3_sv.test.ts`):
+  - **Preprocessor Upgrades**: Function-like macros (`` `define MACRO(a, b) ... `` with nested expansion & backslash line continuation) and conditional compilation (`` `ifdef `` / `` `ifndef `` / `` `elsif `` / `` `else `` / `` `endif `` / `` `undef ``).
+  - **SystemVerilog `interface` & `modport`**: Parameterized `interface ... endinterface` instantiation, `modport` declarations, module interface port connections (`iface.modport` / `iface`), canonical `signalAliases` resolution for reads/writes/sensitivity (`@(posedge bus.clk)`), and hierarchy tree display.
+  - **Testbench Synchronization & `final` Block**: Level-sensitive `wait (cond);`, named `event` (`event ev; -> ev; @(ev)`), `disable fork;` / `wait fork;` for timeout-guarded coroutines, and IEEE 1800 `final` blocks executed at simulation completion.
+  - **Set-Membership `inside` Operator**: `expr inside {val, [lo:hi], 4'b10??}` with range and wildcard matching, plus syntax highlighting keywords (`modport`, `event`, `wait`, `disable`, `inside`).
+
 ## [v0.2-r0.1] - 2026-12-21
 
 ### Fixed / Changed
