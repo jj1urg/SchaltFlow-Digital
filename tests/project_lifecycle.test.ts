@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildDigitalModuleTree } from '../src/core/moduleTree';
 import {
   createBlankDigitalProject,
+  shouldConfirmBeforeLoadSample,
   shouldConfirmBeforeNewProject,
 } from '../src/core/projectLifecycle';
 import { DIGITAL_SAMPLES } from '../src/core/samples';
@@ -59,6 +60,12 @@ describe('SchaltFlow Digital — Project lifecycle (New Project 4-choice guard)'
         }),
       ).toBe(true);
     }
+  });
+
+  it('requires confirmation before loading a sample whenever at least one HDL tab remains open', () => {
+    expect(shouldConfirmBeforeLoadSample(0)).toBe(false);
+    expect(shouldConfirmBeforeLoadSample(1)).toBe(true);
+    expect(shouldConfirmBeforeLoadSample(2)).toBe(true);
   });
 });
 

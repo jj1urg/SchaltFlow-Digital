@@ -277,6 +277,14 @@ export function shouldConfirmBeforeNewProject(params: NewProjectGuardParams): bo
 }
 
 /**
+ * Loading a sample replaces open HDL file tabs. Confirm whenever at least one
+ * tab remains open so open files are never overwritten without confirmation.
+ */
+export function shouldConfirmBeforeLoadSample(openTabCount: number): boolean {
+  return openTabCount > 0;
+}
+
+/**
  * Create a clean minimal starter project (1 module + 1 testbench) that simulates
  * cleanly out of the box when the user starts a fresh Digital project.
  */

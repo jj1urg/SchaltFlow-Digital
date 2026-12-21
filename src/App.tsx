@@ -15,9 +15,10 @@ import {
   removeFileFromProject,
   removeModuleFromProject,
   removePackageOrHeaderFromProject,
+  shouldConfirmBeforeLoadSample,
   shouldConfirmBeforeNewProject,
 } from './core/projectLifecycle';
-import { createProjectFromSample } from './core/samples';
+import { createProjectFromSample, DIGITAL_SAMPLES } from './core/samples';
 import { createSimEngineClient, SimEngineClient } from './core/simClient';
 import { formatSimTime } from './core/simConfig';
 import { exportVcd, sampleAtTime } from './core/simulator';
@@ -92,7 +93,9 @@ export const App: React.FC = () => {
   );
   const [toast, setToast] = useState<string | null>(null);
   const [conflictModalOpen, setConflictModalOpen] = useState(false);
-  const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
+  const [pendingReplaceAction, setPendingReplaceAction] = useState<
+    null | { kind: 'new_project' } | { kind: 'load_sample'; sampleId: string; sampleName: string }
+  >(null);
   const [isPristineBlank, setIsPristineBlank] = useState(false);
 
   // Touch / compact responsive detection (consistent with Logic & Analog)
@@ -281,9 +284,24 @@ export const App: React.FC = () => {
       setProject(blank);
       setIsPristineBlank(true);
       setView('process');
-      setNewProjectModalOpen(false);
+      setPendingReplaceAction(null);
       void runSimForProject(blank, true);
       notify(toastMsg);
+    },
+    [cloudSync, notify, project.settings.inputMode, runSimForProject],
+  );
+
+  const applySampleProject = useCallback(
+    (sampleId: string, toastMsg?: string) => {
+      const next = createProjectFromSample(sampleId);
+      next.settings.inputMode = project.settings.inputMode;
+      cloudSync.detachToLocal();
+      setProject(next);
+      setIsPristineBlank(false);
+      setPendingReplaceAction(null);
+      setView(sampleId === 'alu_pipeline' ? 'hierarchy' : 'fsm');
+      void runSimForProject(next, Boolean(toastMsg));
+      if (toastMsg) notify(toastMsg);
     },
     [cloudSync, notify, project.settings.inputMode, runSimForProject],
   );
@@ -298,37 +316,52 @@ export const App: React.FC = () => {
       resetToBlankProject();
       return;
     }
-    setNewProjectModalOpen(true);
+    setPendingReplaceAction({ kind: 'new_project' });
   };
 
-  const handleNewProjectChoice = async (choice: NewProjectChoice) => {
-    if (choice === 'cancel') {
-      setNewProjectModalOpen(false);
+  const handleSelectSample = (sampleId: string) => {
+    if (!shouldConfirmBeforeLoadSample(project.files.length)) {
+      applySampleProject(sampleId);
       return;
     }
+    const sampleName = DIGITAL_SAMPLES.find((s) => s.id === sampleId)?.name ?? sampleId;
+    setPendingReplaceAction({ kind: 'load_sample', sampleId, sampleName });
+  };
+
+  const handleReplaceChoice = async (choice: NewProjectChoice) => {
+    const action = pendingReplaceAction;
+    if (choice === 'cancel' || !action) {
+      setPendingReplaceAction(null);
+      return;
+    }
+    const execute = (msg: string) => {
+      if (action.kind === 'load_sample') {
+        applySampleProject(action.sampleId, msg);
+      } else {
+        resetToBlankProject(msg);
+      }
+    };
+    const doneLabel =
+      action.kind === 'load_sample'
+        ? `サンプル「${action.sampleName}」を読み込みました`
+        : '新規プロジェクトを作成しました';
     if (choice === 'save_cloud') {
       const saved = await cloudSync.saveToCloudNow();
       if (saved) {
-        resetToBlankProject('クラウドへ保存し、新規プロジェクトを作成しました');
+        execute(`クラウドへ保存し、${doneLabel}`);
       }
       return;
     }
     if (choice === 'save_local') {
       handleSaveProjectFile();
-      resetToBlankProject('ローカルへ保存し、新規プロジェクトを作成しました');
+      execute(`ローカルへ保存し、${doneLabel}`);
       return;
     }
-    resetToBlankProject('前のプロジェクトを破棄し、新規プロジェクトを作成しました');
-  };
-
-  const handleSelectSample = (sampleId: string) => {
-    const next = createProjectFromSample(sampleId);
-    next.settings.inputMode = project.settings.inputMode;
-    cloudSync.detachToLocal();
-    setProject(next);
-    setIsPristineBlank(false);
-    setView(sampleId === 'alu_pipeline' ? 'hierarchy' : 'fsm');
-    void runSimForProject(next, false);
+    execute(
+      action.kind === 'load_sample'
+        ? `前のタブを閉じてサンプル「${action.sampleName}」を読み込みました`
+        : '前のプロジェクトを破棄し、新規プロジェクトを作成しました',
+    );
   };
 
   const handleUpdateFileContent = (id: string, content: string) => {
@@ -699,14 +732,21 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {newProjectModalOpen && (
+      {pendingReplaceAction && (
         <NewProjectModal
+          mode={pendingReplaceAction.kind}
+          sampleName={
+            pendingReplaceAction.kind === 'load_sample'
+              ? pendingReplaceAction.sampleName
+              : undefined
+          }
+          openTabCount={project.files.length}
           projectName={project.name}
           userLoggedIn={Boolean(cloudSync.user)}
           linkedProjectId={cloudSync.syncState.projectId}
           syncStatus={cloudSync.syncState.status}
           busy={cloudSync.busyAction}
-          onChoice={(choice) => void handleNewProjectChoice(choice)}
+          onChoice={(choice) => void handleReplaceChoice(choice)}
         />
       )}
 
