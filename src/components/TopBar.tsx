@@ -6,6 +6,7 @@ import {
   Download,
   FilePlus2,
   FolderOpen,
+  HelpCircle,
   Loader2,
   MessageSquarePlus,
   Play,
@@ -30,6 +31,7 @@ interface TopBarProps {
   onExportVcd: () => void;
   canExportVcd: boolean;
   onOpenFeedback: () => void;
+  onOpenHelp: () => void;
   cloudSync: CloudSyncToolbarProps;
 }
 
@@ -47,6 +49,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onExportVcd,
   canExportVcd,
   onOpenFeedback,
+  onOpenHelp,
   cloudSync,
 }) => {
   const openFileRef = useRef<HTMLInputElement>(null);
@@ -155,32 +158,9 @@ export const TopBar: React.FC<TopBarProps> = ({
               </select>
             </label>
           )}
-
-          <label className="select-pill" data-tooltip="組み込みマルチファイルサンプルを読み込み">
-            <BookOpen size={13} />
-            <select
-              defaultValue=""
-              aria-label="サンプルを読み込む"
-              onChange={(e) => {
-                if (e.target.value) {
-                  onSelectSample(e.target.value);
-                  e.target.value = '';
-                }
-              }}
-            >
-              <option value="" disabled>
-                サンプル...
-              </option>
-              {DIGITAL_SAMPLES.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
-            </select>
-          </label>
         </div>
 
-        {/* Right: New / Save / Open / VCD / CloudSync / Feedback (consistent order with Logic & Analog) */}
+        {/* Right: New / Save / Open / VCD / CloudSync / Samples / Feedback / Help (consistent order with Logic & Analog) */}
         <div className="toolbar-group right-group">
           <button
             type="button"
@@ -241,6 +221,35 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           <CloudSyncToolbarControls {...cloudSync} />
 
+          <div className="divider" />
+
+          <label
+            className="select-pill"
+            data-tooltip="組み込みマルチファイルサンプルを読み込み"
+            data-tooltip-align="right"
+          >
+            <BookOpen size={13} />
+            <select
+              defaultValue=""
+              aria-label="サンプルを読み込む"
+              onChange={(e) => {
+                if (e.target.value) {
+                  onSelectSample(e.target.value);
+                  e.target.value = '';
+                }
+              }}
+            >
+              <option value="" disabled>
+                サンプル...
+              </option>
+              {DIGITAL_SAMPLES.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
           <button
             type="button"
             className="icon-btn"
@@ -250,6 +259,17 @@ export const TopBar: React.FC<TopBarProps> = ({
             aria-label="フィードバックを送る"
           >
             <MessageSquarePlus size={15} />
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onOpenHelp}
+            data-tooltip="使い方ガイド・ショートカット (?)"
+            data-tooltip-align="right"
+            aria-label="使い方ガイドを開く"
+          >
+            <HelpCircle size={15} />
           </button>
         </div>
       </div>

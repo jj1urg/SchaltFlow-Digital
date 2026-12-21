@@ -409,31 +409,94 @@ export function vecCaseMatch(
   return true;
 }
 
-export function formatVec(v: LogicVec, radix: WaveformRadix): string {
-  if (radix === 'bin') return v.bits;
-  if (radix === 'hex') {
-    const padLen = Math.ceil(v.width / 4) * 4;
-    const padded = v.bits.padStart(
-      padLen,
-      v.bits[0] === 'X' || v.bits[0] === 'Z' ? v.bits[0] : '0',
-    );
-    let out = '';
-    for (let i = 0; i < padded.length; i += 4) {
-      const nib = padded.slice(i, i + 4);
-      if (nib.includes('X')) out += 'X';
-      else if (nib.includes('Z')) out += 'Z';
-      else out += Number.parseInt(nib, 2).toString(16).toUpperCase();
+export function formatVec(
+  v: LogicVec,
+  radix: WaveformRadix,
+  fracBits = 0,
+  maxDecPlaces = 6,
+): string {
+  const f = Math.max(0, Math.min(v.width, Math.round(fracBits)));
+
+  if (f === 0) {
+    if (radix === 'bin') return v.bits;
+    if (radix === 'hex') {
+      const padLen = Math.ceil(v.width / 4) * 4;
+      const padded = v.bits.padStart(
+        padLen,
+        v.bits[0] === 'X' || v.bits[0] === 'Z' ? v.bits[0] : '0',
+      );
+      let out = '';
+      for (let i = 0; i < padded.length; i += 4) {
+        const nib = padded.slice(i, i + 4);
+        if (nib.includes('X')) out += 'X';
+        else if (nib.includes('Z')) out += 'Z';
+        else out += Number.parseInt(nib, 2).toString(16).toUpperCase();
+      }
+      return out;
     }
-    return out;
-  }
-  if (radix === 'dec') {
+    if (radix === 'dec') {
+      if (hasUnknown(v)) return v.bits.includes('X') ? 'X' : 'Z';
+      return BigInt(`0b${v.bits}`).toString(10);
+    }
+    // signed
     if (hasUnknown(v)) return v.bits.includes('X') ? 'X' : 'Z';
-    return BigInt(`0b${v.bits}`).toString(10);
+    const signedVec: LogicVec = { width: v.width, bits: v.bits, signed: true };
+    return (vecToBigInt(signedVec) ?? 0n).toString(10);
   }
-  // signed
+
+  // --- Fixed-point formatting (f > 0 fractional bits) ---
+  const intLen = v.width - f;
+  if (radix === 'bin') {
+    const intPart = intLen > 0 ? v.bits.slice(0, intLen) : '0';
+    const fracPart = v.bits.slice(intLen);
+    return `${intPart}.${fracPart}`;
+  }
+
+  if (radix === 'hex') {
+    const intBits = intLen > 0 ? v.bits.slice(0, intLen) : '';
+    const intHex =
+      intBits.length > 0
+        ? formatVec({ width: intBits.length, bits: intBits, signed: false }, 'hex', 0)
+        : v.bits.includes('X')
+          ? 'X'
+          : v.bits.includes('Z')
+            ? 'Z'
+            : '0';
+    const fracBitsStr = v.bits.slice(intLen);
+    const padFrac = fracBitsStr.padEnd(Math.ceil(f / 4) * 4, '0');
+    let fracHex = '';
+    for (let i = 0; i < padFrac.length; i += 4) {
+      const nib = padFrac.slice(i, i + 4);
+      if (nib.includes('X')) fracHex += 'X';
+      else if (nib.includes('Z')) fracHex += 'Z';
+      else fracHex += Number.parseInt(nib, 2).toString(16).toUpperCase();
+    }
+    return `${intHex}.${fracHex}`;
+  }
+
+  // Exact BigInt fixed-point decimal ('dec' / 'signed')
   if (hasUnknown(v)) return v.bits.includes('X') ? 'X' : 'Z';
-  const signedVec: LogicVec = { width: v.width, bits: v.bits, signed: true };
-  return (vecToBigInt(signedVec) ?? 0n).toString(10);
+  const u = BigInt(`0b${v.bits}`);
+  let signedVal = u;
+  if (radix === 'signed' && v.bits[0] === '1') {
+    signedVal = u - (1n << BigInt(v.width));
+  }
+  const neg = signedVal < 0n;
+  const absVal = neg ? -signedVal : signedVal;
+  let intPart = absVal >> BigInt(f);
+  const mask = (1n << BigInt(f)) - 1n;
+  const rem = absVal & mask;
+  const decPlaces = Math.min(f, Math.max(1, maxDecPlaces));
+  const scale = 10n ** BigInt(decPlaces);
+  const denom = 1n << BigInt(f);
+  let rounded = (rem * scale + (denom >> 1n)) / denom;
+  if (rounded >= scale) {
+    intPart += 1n;
+    rounded -= scale;
+  }
+  const fracStr = rounded.toString().padStart(decPlaces, '0').replace(/0+$/, '');
+  const sign = neg && (intPart > 0n || fracStr !== '') ? '-' : '';
+  return fracStr ? `${sign}${intPart.toString()}.${fracStr}` : `${sign}${intPart.toString()}`;
 }
 
 export function formatBitsWithEnum(
@@ -441,12 +504,13 @@ export function formatBitsWithEnum(
   radix: WaveformRadix,
   enumLabels?: Record<string, string>,
   signed = false,
+  fracBits = 0,
 ): string {
   if (enumLabels && enumLabels[bits]) {
     return enumLabels[bits];
   }
   if (bits.length === 1) return bits;
-  return formatVec({ width: bits.length, bits, signed }, radix);
+  return formatVec({ width: bits.length, bits, signed }, radix, fracBits);
 }
 
 /**

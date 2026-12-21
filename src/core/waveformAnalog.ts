@@ -116,14 +116,19 @@ export function computeAnalogRange(values: readonly (number | null)[]): AnalogRa
   };
 }
 
-export function formatAnalogBound(value: number): string {
+export function formatAnalogBound(value: number, fracBits = 0): string {
   if (!Number.isFinite(value)) return '—';
-  const abs = Math.abs(value);
-  if (abs >= 1e9) return `${(value / 1e9).toFixed(1)}G`;
-  if (abs >= 1e6) return `${(value / 1e6).toFixed(1)}M`;
-  if (abs >= 1e4) return `${(value / 1e3).toFixed(1)}k`;
-  if (Number.isInteger(value)) return String(value);
-  return value.toFixed(1);
+  const f = Math.max(0, Math.min(32, Math.round(fracBits)));
+  const scaled = f > 0 ? value / 2 ** f : value;
+  const abs = Math.abs(scaled);
+  if (abs >= 1e9) return `${(scaled / 1e9).toFixed(1)}G`;
+  if (abs >= 1e6) return `${(scaled / 1e6).toFixed(1)}M`;
+  if (abs >= 1e4) return `${(scaled / 1e3).toFixed(1)}k`;
+  if (Number.isInteger(scaled)) return String(scaled);
+  if (f > 0) {
+    return Number(scaled.toFixed(Math.min(4, Math.max(2, Math.ceil(f * 0.30103))))).toString();
+  }
+  return scaled.toFixed(1);
 }
 
 function fmtCoord(n: number): string {
@@ -409,17 +414,54 @@ export function resolveSignalAnalogSigned(
   return sigSigned;
 }
 
+export function resolveSignalFracBits(override: number | undefined, globalFracBits = 0): number {
+  const raw = override !== undefined ? override : globalFracBits;
+  return Number.isFinite(raw) ? Math.max(0, Math.min(32, Math.round(raw))) : 0;
+}
+
+export function setSignalFracBitsOverride(
+  current: Record<string, number> | undefined,
+  signalPath: string,
+  fracBits: number | undefined,
+): Record<string, number> {
+  const next: Record<string, number> = { ...current };
+  if (fracBits === undefined || !Number.isFinite(fracBits)) {
+    delete next[signalPath];
+  } else {
+    next[signalPath] = Math.max(0, Math.min(32, Math.round(fracBits)));
+  }
+  return next;
+}
+
 export function formatSignalWaveformValue(params: {
   bits: string;
   globalRadix: WaveformRadix;
   overrideRadix?: SignalRadixSetting;
+  globalFracBits?: number;
+  overrideFracBits?: number;
   enumLabels?: Record<string, string>;
   sigSigned?: boolean;
 }): string {
-  const { bits, globalRadix, overrideRadix, enumLabels, sigSigned = false } = params;
-  const isForced = Boolean(overrideRadix && overrideRadix !== 'inherit');
+  const {
+    bits,
+    globalRadix,
+    overrideRadix,
+    globalFracBits = 0,
+    overrideFracBits,
+    enumLabels,
+    sigSigned = false,
+  } = params;
+  const isForcedRadix = Boolean(overrideRadix && overrideRadix !== 'inherit');
   const effectiveRadix = resolveSignalRadix(overrideRadix, globalRadix);
-  return formatBitsWithEnum(bits, effectiveRadix, isForced ? undefined : enumLabels, sigSigned);
+  const effectiveFrac = resolveSignalFracBits(overrideFracBits, globalFracBits);
+  const suppressEnum = isForcedRadix || effectiveFrac > 0;
+  return formatBitsWithEnum(
+    bits,
+    effectiveRadix,
+    suppressEnum ? undefined : enumLabels,
+    sigSigned,
+    effectiveFrac,
+  );
 }
 
 export function setSignalRadixOverride(

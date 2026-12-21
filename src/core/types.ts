@@ -18,7 +18,11 @@ export interface DigitalProjectSettings {
   inputMode: InputMode;
   maxSimTime: number;
   radix: WaveformRadix;
+  /** Global fixed-point fractional bit width (0 = integer) */
+  fracBits?: number;
   signalRadix?: Record<string, WaveformRadix>;
+  /** Per-signal fixed-point fractional bit width override (`undefined` = inherit global) */
+  signalFracBits?: Record<string, number>;
 }
 
 export interface DigitalProject {

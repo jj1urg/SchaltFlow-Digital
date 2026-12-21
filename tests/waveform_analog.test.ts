@@ -1,16 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { formatGroupedBinary } from '../src/core/logic4';
+import { formatGroupedBinary, formatVec } from '../src/core/logic4';
 import {
   buildAnalogTrace,
   computeAnalogRange,
   computeWaveformViewport,
   cycleWaveformDisplayMode,
   decimateDigitalSegments,
+  formatAnalogBound,
   formatSignalWaveformValue,
   parseAnalogBits,
   resolveSignalAnalogSigned,
+  resolveSignalFracBits,
   resolveSignalRadix,
   sampleAnalogValueAtTime,
+  setSignalFracBitsOverride,
   setSignalRadixOverride,
 } from '../src/core/waveformAnalog';
 
@@ -223,5 +226,54 @@ describe('SchaltFlow Digital — Multi-bit Analog Waveform Helpers', () => {
     expect(formatGroupedBinary('1010')).toBe('1010');
     expect(formatGroupedBinary('10110')).toBe('1_0110');
     expect(formatGroupedBinary('1100101011110000')).toBe('1100_1010_1111_0000');
+  });
+
+  it('formats fixed-point values accurately with configurable fractional bits (Q-format) globally and per-signal', () => {
+    // 14-bit Q0.13 peak sine: +8191 / 8192 = 0.9998779... -> 0.999878
+    const posPeak = (0x1fff).toString(2).padStart(14, '0');
+    const negPeak = (0x2001).toString(2).padStart(14, '0');
+    expect(formatVec({ width: 14, bits: posPeak, signed: true }, 'signed', 13)).toBe('0.999878');
+    expect(formatVec({ width: 14, bits: negPeak, signed: true }, 'signed', 13)).toBe('-0.999878');
+
+    // 8-bit Q4.4: 0xC8 = 200 unsigned / -56 signed -> +12.5 / -3.5
+    expect(formatVec({ width: 8, bits: '11001000', signed: false }, 'signed', 4)).toBe('-3.5');
+    expect(formatVec({ width: 8, bits: '11001000', signed: false }, 'dec', 4)).toBe('12.5');
+    expect(formatVec({ width: 8, bits: '11001000', signed: false }, 'bin', 4)).toBe('1100.1000');
+    expect(formatVec({ width: 8, bits: '11001000', signed: false }, 'hex', 4)).toBe('C.8');
+
+    // Unknown bits in fixed-point
+    expect(formatVec({ width: 4, bits: '01X0', signed: false }, 'signed', 2)).toBe('X');
+    expect(formatVec({ width: 4, bits: '01X0', signed: false }, 'bin', 2)).toBe('01.X0');
+
+    // Per-signal fracBits override resolution & storage helper
+    expect(resolveSignalFracBits(undefined, 8)).toBe(8);
+    expect(resolveSignalFracBits(13, 8)).toBe(13);
+    expect(resolveSignalFracBits(0, 8)).toBe(0);
+
+    const map1 = setSignalFracBitsOverride(undefined, 'tb.sin_out', 13);
+    expect(map1).toEqual({ 'tb.sin_out': 13 });
+    const map2 = setSignalFracBitsOverride(map1, 'tb.sin_out', undefined);
+    expect(map2).toEqual({});
+
+    // Waveform signal value formatting uses per-signal override when present, else global fracBits
+    expect(
+      formatSignalWaveformValue({
+        bits: posPeak,
+        globalRadix: 'signed',
+        globalFracBits: 0,
+        overrideFracBits: 13,
+      }),
+    ).toBe('0.999878');
+    expect(
+      formatSignalWaveformValue({
+        bits: '11001000',
+        globalRadix: 'dec',
+        globalFracBits: 4,
+      }),
+    ).toBe('12.5');
+
+    // Analog bound formatting scales by 2^-fracBits when fixed-point is active
+    expect(formatAnalogBound(8192, 13)).toBe('1');
+    expect(formatAnalogBound(-4096, 13)).toBe('-0.5');
   });
 });

@@ -28,6 +28,7 @@ import {
   formatAnalogBound,
   formatSignalWaveformValue,
   resolveSignalAnalogSigned,
+  resolveSignalFracBits,
   sampleAnalogValueAtTime,
   type WaveformDisplayMode,
 } from '../core/waveformAnalog';
@@ -47,8 +48,12 @@ interface WaveformDockProps {
   onToggleWatchSignal: (path: string) => void;
   radix: WaveformRadix;
   onChangeRadix: (radix: WaveformRadix) => void;
+  fracBits: number;
+  onChangeFracBits: (fracBits: number) => void;
   signalRadixOverrides: Record<string, WaveformRadix>;
   onChangeSignalRadix: (path: string, setting: SignalRadixSetting) => void;
+  signalFracBitsOverrides: Record<string, number>;
+  onChangeSignalFracBits: (path: string, fracBits: number | undefined) => void;
   onExportVcd: () => void;
   onNotify?: (msg: string) => void;
   height: number;
@@ -109,8 +114,12 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
   onToggleWatchSignal,
   radix,
   onChangeRadix,
+  fracBits,
+  onChangeFracBits,
   signalRadixOverrides,
   onChangeSignalRadix,
+  signalFracBitsOverrides,
+  onChangeSignalFracBits,
   onExportVcd,
   onNotify,
   height,
@@ -167,8 +176,8 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
     clientX: number,
     clientY: number,
   ) => {
-    const estW = 224;
-    const estH = sig.width > 1 ? 300 : 195;
+    const estW = 240;
+    const estH = sig.width > 1 ? 390 : 195;
     const x = Math.max(8, Math.min(clientX, window.innerWidth - estW - 8));
     const y = Math.max(8, Math.min(clientY, window.innerHeight - estH - 8));
     setSignalMenu({ path: sig.path, shortPath, width: sig.width, x, y });
@@ -278,6 +287,8 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
     return displayedSignals.map((sig) => {
       const mode: WaveformDisplayMode = sig.width > 1 ? (signalModes[sig.path] ?? 'bus') : 'bus';
       const overrideRadix: SignalRadixSetting = signalRadixOverrides[sig.path] ?? 'inherit';
+      const overrideFracBits = signalFracBitsOverrides[sig.path];
+      const effectiveFracBits = resolveSignalFracBits(overrideFracBits, fracBits);
       const rowHeight = mode === 'bus' ? ROW_H : ANALOG_ROW_H;
       const topY = cursorY;
       cursorY += rowHeight;
@@ -297,13 +308,25 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
               viewMaxX,
             })
           : null;
-      return { sig, mode, overrideRadix, topY, rowHeight, useSigned, analog };
+      return {
+        sig,
+        mode,
+        overrideRadix,
+        overrideFracBits,
+        effectiveFracBits,
+        topY,
+        rowHeight,
+        useSigned,
+        analog,
+      };
     });
   }, [
     displayedSignals,
     signalModes,
     signalRadixOverrides,
+    signalFracBitsOverrides,
     radix,
+    fracBits,
     trace,
     endTime,
     plotWidth,
@@ -788,6 +811,25 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
               <option value="signed">SIGNED</option>
             </select>
           </label>
+          <label
+            className={`mini-select ${fracBits > 0 ? 'active-fixed' : ''}`}
+            data-tooltip="固定小数点の小数部ビット数 (0=整数、例: Q0.13 なら 13)"
+            data-tooltip-align="right"
+          >
+            <span>小数bit</span>
+            <input
+              type="number"
+              className="mini-num-input"
+              min={0}
+              max={32}
+              value={fracBits}
+              aria-label="固定小数点の小数部ビット数"
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                onChangeFracBits(Number.isFinite(v) ? Math.max(0, Math.min(32, Math.round(v))) : 0);
+              }}
+            />
+          </label>
           <button
             type="button"
             className={`icon-btn compact ${anyMultiBitAnalog ? 'active-blue' : ''}`}
@@ -959,99 +1001,126 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
             <div className="wave-names-head">
               信号 ({displayedSignals.length}) · 右クリックで個別基数
             </div>
-            {rowLayouts.map(({ sig, mode, overrideRadix, rowHeight, analog }) => {
-              const sampled = sampleSignalAtTime(trace.changes[sig.path], currentTime, sig.width);
-              const valStr = formatSignalWaveformValue({
-                bits: sampled.value,
-                globalRadix: radix,
+            {rowLayouts.map(
+              ({
+                sig,
+                mode,
                 overrideRadix,
-                enumLabels: sig.enumLabels,
-                sigSigned: sig.signed,
-              });
-              const shortPath = sig.path.replace(`${trace.topModule}.`, '');
-              const isAnalog = mode !== 'bus';
-              const hasRadixOverride = overrideRadix !== 'inherit';
-              return (
-                <div
-                  key={sig.path}
-                  className={`wave-name-row ${sampled.changedAtT ? 'hot' : ''} ${isAnalog ? 'analog-row' : ''}`}
-                  style={{ height: rowHeight }}
-                  title={`${sig.path} [${sig.width}bit] = ${sampled.value} (右クリックで基数・表示を個別設定)`}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    openSignalMenuAt(sig, shortPath, e.clientX, e.clientY);
-                  }}
-                  onTouchStart={(e) => {
-                    if (e.touches.length !== 1) {
-                      cancelLongPress();
-                      return;
-                    }
-                    const touch = e.touches[0];
-                    longPressOriginRef.current = { x: touch.clientX, y: touch.clientY };
-                    longPressTimerRef.current = window.setTimeout(() => {
-                      openSignalMenuAt(sig, shortPath, touch.clientX, touch.clientY);
-                      longPressTimerRef.current = null;
-                    }, 450);
-                  }}
-                  onTouchMove={(e) => {
-                    const origin = longPressOriginRef.current;
-                    if (!origin || e.touches.length !== 1) return;
-                    const t = e.touches[0];
-                    if (Math.hypot(t.clientX - origin.x, t.clientY - origin.y) > 8) {
-                      cancelLongPress();
-                    }
-                  }}
-                  onTouchEnd={cancelLongPress}
-                  onTouchCancel={cancelLongPress}
-                >
-                  <div className="wave-name-main">
-                    <span className="wave-sig-name">{shortPath}</span>
-                    <div className="wave-name-right">
-                      {hasRadixOverride && (
-                        <button
-                          type="button"
-                          className="wave-radix-badge"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            openSignalMenuAt(sig, shortPath, rect.left, rect.bottom + 4);
-                          }}
-                          title={`個別基数: ${overrideRadix.toUpperCase()} — クリックで変更`}
+                overrideFracBits,
+                effectiveFracBits,
+                rowHeight,
+                analog,
+              }) => {
+                const sampled = sampleSignalAtTime(trace.changes[sig.path], currentTime, sig.width);
+                const valStr = formatSignalWaveformValue({
+                  bits: sampled.value,
+                  globalRadix: radix,
+                  overrideRadix,
+                  globalFracBits: fracBits,
+                  overrideFracBits,
+                  enumLabels: sig.enumLabels,
+                  sigSigned: sig.signed,
+                });
+                const shortPath = sig.path.replace(`${trace.topModule}.`, '');
+                const isAnalog = mode !== 'bus';
+                const hasRadixOverride = overrideRadix !== 'inherit';
+                const hasFracOverride = overrideFracBits !== undefined;
+                return (
+                  <div
+                    key={sig.path}
+                    className={`wave-name-row ${sampled.changedAtT ? 'hot' : ''} ${isAnalog ? 'analog-row' : ''}`}
+                    style={{ height: rowHeight }}
+                    title={`${sig.path} [${sig.width}bit] = ${valStr}${effectiveFracBits > 0 ? ` (Q${effectiveFracBits})` : ''} (右クリックで基数・固定小数点を個別設定)`}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openSignalMenuAt(sig, shortPath, e.clientX, e.clientY);
+                    }}
+                    onTouchStart={(e) => {
+                      if (e.touches.length !== 1) {
+                        cancelLongPress();
+                        return;
+                      }
+                      const touch = e.touches[0];
+                      longPressOriginRef.current = { x: touch.clientX, y: touch.clientY };
+                      longPressTimerRef.current = window.setTimeout(() => {
+                        openSignalMenuAt(sig, shortPath, touch.clientX, touch.clientY);
+                        longPressTimerRef.current = null;
+                      }, 450);
+                    }}
+                    onTouchMove={(e) => {
+                      const origin = longPressOriginRef.current;
+                      if (!origin || e.touches.length !== 1) return;
+                      const t = e.touches[0];
+                      if (Math.hypot(t.clientX - origin.x, t.clientY - origin.y) > 8) {
+                        cancelLongPress();
+                      }
+                    }}
+                    onTouchEnd={cancelLongPress}
+                    onTouchCancel={cancelLongPress}
+                  >
+                    <div className="wave-name-main">
+                      <span className="wave-sig-name">{shortPath}</span>
+                      <div className="wave-name-right">
+                        {hasRadixOverride && (
+                          <button
+                            type="button"
+                            className="wave-radix-badge"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              openSignalMenuAt(sig, shortPath, rect.left, rect.bottom + 4);
+                            }}
+                            title={`個別基数: ${overrideRadix.toUpperCase()} — クリックで変更`}
+                          >
+                            {radixBadgeLabel(overrideRadix)}
+                          </button>
+                        )}
+                        {sig.width > 1 && (hasFracOverride || effectiveFracBits > 0) && (
+                          <button
+                            type="button"
+                            className="wave-q-badge"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              openSignalMenuAt(sig, shortPath, rect.left, rect.bottom + 4);
+                            }}
+                            title={`固定小数点: 小数部 ${effectiveFracBits} bit — クリックで変更`}
+                          >
+                            Q{effectiveFracBits}
+                          </button>
+                        )}
+                        {sig.width > 1 && (
+                          <button
+                            type="button"
+                            className={`wave-mode-btn ${mode}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCycleSignalMode(sig.path);
+                            }}
+                            title={modeTooltip(getSignalMode(sig.path, sig.width))}
+                            aria-label={`${shortPath} 表示モード切替 (${modeShortLabel(mode)})`}
+                          >
+                            {modeShortLabel(mode)}
+                          </button>
+                        )}
+                        <span
+                          className="wave-sig-val"
+                          style={{ color: bitStrokeColor(sampled.value) }}
                         >
-                          {radixBadgeLabel(overrideRadix)}
-                        </button>
-                      )}
-                      {sig.width > 1 && (
-                        <button
-                          type="button"
-                          className={`wave-mode-btn ${mode}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCycleSignalMode(sig.path);
-                          }}
-                          title={modeTooltip(getSignalMode(sig.path, sig.width))}
-                          aria-label={`${shortPath} 表示モード切替 (${modeShortLabel(mode)})`}
-                        >
-                          {modeShortLabel(mode)}
-                        </button>
-                      )}
-                      <span
-                        className="wave-sig-val"
-                        style={{ color: bitStrokeColor(sampled.value) }}
-                      >
-                        {valStr}
-                      </span>
+                          {valStr}
+                        </span>
+                      </div>
                     </div>
+                    {isAnalog && analog?.range.valid && (
+                      <div className="wave-analog-bounds">
+                        <span>max {formatAnalogBound(analog.range.max, effectiveFracBits)}</span>
+                        <span>min {formatAnalogBound(analog.range.min, effectiveFracBits)}</span>
+                      </div>
+                    )}
                   </div>
-                  {isAnalog && analog?.range.valid && (
-                    <div className="wave-analog-bounds">
-                      <span>max {formatAnalogBound(analog.range.max)}</span>
-                      <span>min {formatAnalogBound(analog.range.min)}</span>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                );
+              },
+            )}
           </div>
 
           {/* Right 1:1 Pixel SVG Waveform Canvas */}
@@ -1125,7 +1194,16 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
 
                 {/* Signal Waveforms */}
                 {rowLayouts.map(
-                  ({ sig, mode, overrideRadix, topY, rowHeight, useSigned, analog }) => {
+                  ({
+                    sig,
+                    mode,
+                    overrideRadix,
+                    overrideFracBits,
+                    topY,
+                    rowHeight,
+                    useSigned,
+                    analog,
+                  }) => {
                     const yHi = topY + 6;
                     const yMid = topY + rowHeight / 2;
                     const yLo = topY + rowHeight - 6;
@@ -1350,6 +1428,8 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
                             bits: v,
                             globalRadix: radix,
                             overrideRadix,
+                            globalFracBits: fracBits,
+                            overrideFracBits,
                             enumLabels: sig.enumLabels,
                             sigSigned: sig.signed,
                           });
@@ -1463,6 +1543,44 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
 
           {signalMenu.width > 1 && (
             <>
+              <div className="wave-ctx-divider" />
+              <div className="wave-ctx-section">固定小数点（小数部ビット数）</div>
+              <div className="wave-ctx-fixed-row">
+                <label className="wave-ctx-fixed-label">
+                  <span>小数bit</span>
+                  <input
+                    type="number"
+                    className="wave-ctx-fixed-input"
+                    min={0}
+                    max={Math.min(32, signalMenu.width)}
+                    value={resolveSignalFracBits(
+                      signalFracBitsOverrides[signalMenu.path],
+                      fracBits,
+                    )}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (!Number.isFinite(v)) return;
+                      const clamped = Math.max(0, Math.min(signalMenu.width, Math.round(v)));
+                      onChangeSignalFracBits(signalMenu.path, clamped);
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="wave-ctx-mini-btn"
+                  onClick={() => onChangeSignalFracBits(signalMenu.path, 0)}
+                >
+                  整数(0)
+                </button>
+                <button
+                  type="button"
+                  className="wave-ctx-mini-btn"
+                  disabled={signalFracBitsOverrides[signalMenu.path] === undefined}
+                  onClick={() => onChangeSignalFracBits(signalMenu.path, undefined)}
+                >
+                  一括({fracBits})
+                </button>
+              </div>
               <div className="wave-ctx-divider" />
               <div className="wave-ctx-section">波形表示形式</div>
               {(

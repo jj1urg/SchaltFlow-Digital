@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, Code2, Layers } from 'lucide-react';
 import { CloudConflictModal } from './components/CloudSyncUi';
 import { CodePanel } from './components/CodePanel';
+import { HelpModal } from './components/HelpModal';
 import { NewProjectModal } from './components/NewProjectModal';
 import { TopBar } from './components/TopBar';
 import { VisualizerCanvas } from './components/VisualizerCanvas';
@@ -31,7 +32,7 @@ import type {
   VisualizerView,
   WaveformRadix,
 } from './core/types';
-import { setSignalRadixOverride } from './core/waveformAnalog';
+import { setSignalFracBitsOverride, setSignalRadixOverride } from './core/waveformAnalog';
 import { APP_VERSION } from './core/version';
 import { useCloudSync } from './store/useCloudSync';
 
@@ -56,7 +57,9 @@ function loadInitialProject(): DigitalProject {
             inputMode: savedInput || parsed.settings?.inputMode || 'auto',
             maxSimTime: parsed.settings?.maxSimTime || 2000,
             radix: parsed.settings?.radix || 'hex',
+            fracBits: parsed.settings?.fracBits ?? 0,
             signalRadix: parsed.settings?.signalRadix,
+            signalFracBits: parsed.settings?.signalFracBits,
           },
         };
       }
@@ -93,6 +96,7 @@ export const App: React.FC = () => {
   );
   const [toast, setToast] = useState<string | null>(null);
   const [conflictModalOpen, setConflictModalOpen] = useState(false);
+  const [helpModalOpen, setHelpModalOpen] = useState(false);
   const [pendingReplaceAction, setPendingReplaceAction] = useState<
     null | { kind: 'new_project' } | { kind: 'load_sample'; sampleId: string; sampleName: string }
   >(null);
@@ -131,6 +135,19 @@ export const App: React.FC = () => {
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // '?' shortcut to open Help guide when not typing in an input/textarea
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '?' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      e.preventDefault();
+      setHelpModalOpen((v) => !v);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   // Persist project & inputMode in schaltflow-digital:* namespace
@@ -615,6 +632,10 @@ export const App: React.FC = () => {
       onChangeRadix={(radix: WaveformRadix) =>
         setProject((p) => ({ ...p, settings: { ...p.settings, radix } }))
       }
+      fracBits={project.settings.fracBits ?? 0}
+      onChangeFracBits={(fracBits: number) =>
+        setProject((p) => ({ ...p, settings: { ...p.settings, fracBits } }))
+      }
       signalRadixOverrides={project.settings.signalRadix ?? {}}
       onChangeSignalRadix={(path: string, setting: SignalRadixSetting) =>
         setProject((p) => ({
@@ -622,6 +643,16 @@ export const App: React.FC = () => {
           settings: {
             ...p.settings,
             signalRadix: setSignalRadixOverride(p.settings.signalRadix, path, setting),
+          },
+        }))
+      }
+      signalFracBitsOverrides={project.settings.signalFracBits ?? {}}
+      onChangeSignalFracBits={(path: string, nextFrac: number | undefined) =>
+        setProject((p) => ({
+          ...p,
+          settings: {
+            ...p.settings,
+            signalFracBits: setSignalFracBitsOverride(p.settings.signalFracBits, path, nextFrac),
           },
         }))
       }
@@ -658,6 +689,7 @@ export const App: React.FC = () => {
         onExportVcd={handleExportVcd}
         canExportVcd={Boolean(simResult?.trace)}
         onOpenFeedback={handleOpenFeedback}
+        onOpenHelp={() => setHelpModalOpen(true)}
         cloudSync={{
           authChecked: cloudSync.authChecked,
           user: cloudSync.user,
@@ -731,6 +763,8 @@ export const App: React.FC = () => {
           {toast}
         </div>
       )}
+
+      {helpModalOpen && <HelpModal onClose={() => setHelpModalOpen(false)} />}
 
       {pendingReplaceAction && (
         <NewProjectModal
