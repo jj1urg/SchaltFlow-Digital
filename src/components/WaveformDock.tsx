@@ -5,6 +5,8 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
+  Copy,
   Download,
   ListFilter,
   Pause,
@@ -14,6 +16,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { buildConsoleExportFilename, formatConsoleLog } from '../core/consoleFormat';
 import { formatSimTime } from '../core/simConfig';
 import { sampleSignalAtTime } from '../core/simulator';
 import type { SignalRadixSetting, SimTrace, WaveformRadix } from '../core/types';
@@ -42,6 +45,7 @@ interface WaveformDockProps {
   signalRadixOverrides: Record<string, WaveformRadix>;
   onChangeSignalRadix: (path: string, setting: SignalRadixSetting) => void;
   onExportVcd: () => void;
+  onNotify?: (msg: string) => void;
   height: number;
   onResizeHeight: (h: number) => void;
 }
@@ -103,6 +107,7 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
   signalRadixOverrides,
   onChangeSignalRadix,
   onExportVcd,
+  onNotify,
   height,
   onResizeHeight,
 }) => {
@@ -111,6 +116,9 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
   const [timeZoom, setTimeZoom] = useState(1);
   const [signalModes, setSignalModes] = useState<Record<string, WaveformDisplayMode>>({});
   const [signalMenu, setSignalMenu] = useState<SignalContextMenuState | null>(null);
+  const [includeConsoleTimestamps, setIncludeConsoleTimestamps] = useState(false);
+  const [consoleCopied, setConsoleCopied] = useState(false);
+  const consoleCopiedTimerRef = useRef<number | null>(null);
   const waveNamesRef = useRef<HTMLDivElement>(null);
   const waveAreaRef = useRef<HTMLDivElement>(null);
   const signalMenuRef = useRef<HTMLDivElement>(null);
@@ -344,6 +352,69 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
     onChangeTime(xToTime(x));
   };
 
+  const handleCopyConsole = async () => {
+    if (!trace || trace.console.length === 0) return;
+    const text = formatConsoleLog(trace.console, {
+      includeTimestamps: includeConsoleTimestamps,
+    });
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      // fallback below
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setConsoleCopied(true);
+      if (consoleCopiedTimerRef.current !== null) {
+        window.clearTimeout(consoleCopiedTimerRef.current);
+      }
+      consoleCopiedTimerRef.current = window.setTimeout(() => setConsoleCopied(false), 1800);
+      onNotify?.(`コンソール出力 (${trace.console.length} 行) をコピーしました`);
+    } else {
+      onNotify?.('クリップボードへのコピーに失敗しました');
+    }
+  };
+
+  const handleExportConsoleText = () => {
+    if (!trace || trace.console.length === 0) return;
+    const text = formatConsoleLog(trace.console, {
+      includeTimestamps: includeConsoleTimestamps,
+    });
+    const blob = new Blob([`${text}\n`], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = buildConsoleExportFilename(trace.topModule);
+    a.click();
+    URL.revokeObjectURL(url);
+    onNotify?.(`コンソール出力 (${a.download}) をダウンロードしました`);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (consoleCopiedTimerRef.current !== null) {
+        window.clearTimeout(consoleCopiedTimerRef.current);
+      }
+    };
+  }, []);
+
   // Drag handle to resize dock height
   const startDockResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -556,23 +627,82 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
       )}
 
       {tab === 'console' ? (
-        <div className="console-body">
-          {!trace || trace.console.length === 0 ? (
-            <div className="console-empty">$display 出力はありません</div>
-          ) : (
-            trace.console.map((entry, idx) => (
+        <div className="console-pane">
+          <div className="console-toolbar">
+            <div className="console-toolbar-left">
+              <span className="console-count">{trace ? `${trace.console.length} 行` : '0 行'}</span>
+              <span className="console-hint">
+                テキスト選択コピー対応 · 時刻クリックでタイムトラベル
+              </span>
+            </div>
+            <div className="console-toolbar-right">
               <button
-                key={idx}
                 type="button"
-                className={`console-line ${entry.level}`}
-                onClick={() => onChangeTime(entry.t)}
-                title="クリックしてこの時刻へタイムトラベル"
+                className={`console-tool-btn ${includeConsoleTimestamps ? 'active' : ''}`}
+                onClick={() => setIncludeConsoleTimestamps((v) => !v)}
+                disabled={!trace || trace.console.length === 0}
+                data-tooltip={
+                  includeConsoleTimestamps
+                    ? 'コピー・出力に [t=時刻] を含める（ON）'
+                    : 'コピー・出力を $display 生テキストのみにする（時刻なし）'
+                }
+                data-tooltip-align="right"
+                aria-pressed={includeConsoleTimestamps}
               >
-                <span className="console-time">t={entry.t}</span>
-                <span className="console-text">{entry.text}</span>
+                <Clock size={12} />
+                <span>t=時刻付き</span>
               </button>
-            ))
-          )}
+              <button
+                type="button"
+                className={`console-tool-btn ${consoleCopied ? 'active' : ''}`}
+                onClick={() => void handleCopyConsole()}
+                disabled={!trace || trace.console.length === 0}
+                data-tooltip="コンソール全文をクリップボードへコピー"
+                data-tooltip-align="right"
+              >
+                {consoleCopied ? <Check size={12} /> : <Copy size={12} />}
+                <span>{consoleCopied ? 'コピー済' : 'コピー'}</span>
+              </button>
+              <button
+                type="button"
+                className="console-tool-btn"
+                onClick={handleExportConsoleText}
+                disabled={!trace || trace.console.length === 0}
+                data-tooltip="コンソール出力をテキストファイル (.txt) として保存"
+                data-tooltip-align="right"
+              >
+                <Download size={12} />
+                <span>.txt 出力</span>
+              </button>
+            </div>
+          </div>
+          <div className="console-body">
+            {!trace || trace.console.length === 0 ? (
+              <div className="console-empty">$display 出力はありません</div>
+            ) : (
+              trace.console.map((entry, idx) => (
+                <div key={idx} className={`console-line ${entry.level}`}>
+                  <button
+                    type="button"
+                    className="console-time-btn"
+                    onClick={() => onChangeTime(entry.t)}
+                    title="クリックしてこの時刻へタイムトラベル"
+                  >
+                    t={entry.t}
+                  </button>
+                  <span
+                    className="console-text"
+                    onClick={() => {
+                      const sel = window.getSelection?.()?.toString();
+                      if (!sel) onChangeTime(entry.t);
+                    }}
+                  >
+                    {entry.text}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       ) : !trace ? (
         <div className="console-empty">「実行」を押すと波形が表示されます</div>

@@ -7,12 +7,19 @@ import {
   Cpu,
   FileCode2,
   FolderGit2,
+  Layers,
   Package,
   Plus,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { buildDigitalModuleTree, DigitalModuleTreeNode } from '../core/moduleTree';
+import {
+  buildDigitalModuleTree,
+  type DigitalModuleTreeNode,
+  type DigitalPackageEntry,
+} from '../core/moduleTree';
+import { DIGITAL_SAMPLES } from '../core/samples';
 import type { Diagnostic, HdlSourceFile } from '../core/types';
 
 const HDL_KEYWORDS = new Set([
@@ -204,7 +211,11 @@ interface CodePanelProps {
   onUpdateFileContent: (id: string, content: string) => void;
   onAddFile: () => void;
   onDeleteFile: (id: string) => void;
+  onDeleteModule: (moduleName: string, fileId?: string) => void;
+  onDeletePackage: (entry: DigitalPackageEntry) => void;
   onUploadFiles: (files: FileList) => void;
+  onSelectSample: (sampleId: string) => void;
+  onCreateStarterTemplate: () => void;
   topModule: string;
   availableModules: string[];
   onChangeTopModule: (name: string) => void;
@@ -219,7 +230,11 @@ export const CodePanel: React.FC<CodePanelProps> = ({
   onUpdateFileContent,
   onAddFile,
   onDeleteFile,
+  onDeleteModule,
+  onDeletePackage,
   onUploadFiles,
+  onSelectSample,
+  onCreateStarterTemplate,
   topModule,
   availableModules,
   onChangeTopModule,
@@ -227,8 +242,6 @@ export const CodePanel: React.FC<CodePanelProps> = ({
   onRunSim,
 }) => {
   const uploadRef = useRef<HTMLInputElement>(null);
-  const gutterRef = useRef<HTMLDivElement>(null);
-  const highlightRef = useRef<HTMLPreElement>(null);
   const [showTree, setShowTree] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
@@ -331,6 +344,18 @@ export const CodePanel: React.FC<CodePanelProps> = ({
               TOP化
             </button>
           )}
+          <button
+            type="button"
+            className="code-tree-del"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteModule(node.moduleName, node.fileId);
+            }}
+            title={`モジュール ${node.moduleName} を削除`}
+            aria-label={`モジュール ${node.moduleName} を削除`}
+          >
+            <Trash2 size={11} />
+          </button>
         </div>
         {hasChildren && !isCollapsed && (
           <div>{node.children.map((child) => renderTreeNode(child, depth + 1, false))}</div>
@@ -358,13 +383,11 @@ export const CodePanel: React.FC<CodePanelProps> = ({
     }
   };
 
-  const handleEditorScroll = (e: React.UIEvent<HTMLTextAreaElement>) => {
-    const { scrollTop, scrollLeft } = e.currentTarget;
-    if (gutterRef.current) gutterRef.current.scrollTop = scrollTop;
-    if (highlightRef.current) {
-      highlightRef.current.scrollTop = scrollTop;
-      highlightRef.current.scrollLeft = scrollLeft;
-    }
+  const handleTextareaScroll = (e: React.UIEvent<HTMLTextAreaElement>) => {
+    // Textarea never scrolls independently; outer .code-editor-wrap owns all scrolling
+    // so macOS trackpad overscroll can never detach the caret from highlighted text.
+    if (e.currentTarget.scrollTop !== 0) e.currentTarget.scrollTop = 0;
+    if (e.currentTarget.scrollLeft !== 0) e.currentTarget.scrollLeft = 0;
   };
 
   return (
@@ -433,19 +456,18 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                 onClick={() => onSelectFile(f.id)}
               >
                 <span className="code-tab-name">{f.name}</span>
-                {files.length > 1 && (
-                  <button
-                    type="button"
-                    className="code-tab-del"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDeleteFile(f.id);
-                    }}
-                    aria-label={`${f.name} を削除`}
-                  >
-                    <Trash2 size={11} />
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="code-tab-del"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteFile(f.id);
+                  }}
+                  title={`${f.name} を削除`}
+                  aria-label={`${f.name} を削除`}
+                >
+                  <Trash2 size={11} />
+                </button>
               </div>
             );
           })}
@@ -505,6 +527,18 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                       <span className="code-tree-badge pkg">
                         {pkg.kind === 'package' ? 'PKG' : 'HDR'}
                       </span>
+                      <button
+                        type="button"
+                        className="code-tree-del"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeletePackage(pkg);
+                        }}
+                        title={`${pkg.name} を削除`}
+                        aria-label={`${pkg.name} を削除`}
+                      >
+                        <Trash2 size={11} />
+                      </button>
                     </div>
                   );
                 })}
@@ -520,43 +554,101 @@ export const CodePanel: React.FC<CodePanelProps> = ({
           </aside>
         )}
 
-        <div className="code-editor-wrap">
-          <div className="code-gutter" ref={gutterRef} aria-hidden="true">
-            {highlightedLines.map((_, idx) => {
-              const ln = idx + 1;
-              return (
-                <div key={ln} className={`code-gutter-line ${errorLines.has(ln) ? 'error' : ''}`}>
-                  {ln}
+        {files.length === 0 ? (
+          <div className="empty-workspace">
+            <div className="empty-workspace-card">
+              <div className="empty-workspace-icon">
+                <FileCode2 size={28} className="accent-blue" />
+              </div>
+              <h2 className="empty-workspace-title">開いている HDL タブがありません</h2>
+              <p className="empty-workspace-desc">
+                新規 HDL ファイルを作成するか、ローカルの .sv / .v / .svh
+                ファイルを読み込んでシミュレーションを開始できます。
+              </p>
+              <div className="empty-workspace-actions">
+                <button type="button" className="pill-btn active-blue" onClick={onAddFile}>
+                  <Plus size={14} />
+                  <span>新規HDLを作成</span>
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => uploadRef.current?.click()}
+                >
+                  <Upload size={14} />
+                  <span>HDL読込</span>
+                </button>
+                <button type="button" className="pill-btn" onClick={onCreateStarterTemplate}>
+                  <Sparkles size={14} />
+                  <span>テンプレート作成</span>
+                </button>
+              </div>
+              <div className="empty-workspace-samples">
+                <div className="empty-workspace-sub">
+                  <Layers size={12} />
+                  <span>サンプルから開く</span>
                 </div>
-              );
-            })}
+                <div className="empty-sample-chips">
+                  {DIGITAL_SAMPLES.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      className="empty-sample-chip"
+                      onClick={() => onSelectSample(s.id)}
+                    >
+                      <span className="empty-sample-dot" />
+                      <span>{s.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
-          <div className="code-editor-stage">
-            <pre className="code-highlight-layer" ref={highlightRef} aria-hidden="true">
-              {highlightedLines.map((nodes, idx) => {
-                const ln = idx + 1;
-                return (
-                  <div key={ln} className={`code-hl-line ${errorLines.has(ln) ? 'error' : ''}`}>
-                    {nodes}
-                  </div>
-                );
-              })}
-            </pre>
-            <textarea
-              className="code-textarea"
-              value={activeFile?.content ?? ''}
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              onChange={(e) => {
-                if (activeFile) onUpdateFileContent(activeFile.id, e.target.value);
-              }}
-              onScroll={handleEditorScroll}
-              onKeyDown={handleKeyDown}
-              aria-label="HDL コード入力"
-            />
+        ) : (
+          <div className="code-editor-wrap">
+            <div className="code-editor-inner">
+              <div className="code-gutter" aria-hidden="true">
+                {highlightedLines.map((_, idx) => {
+                  const ln = idx + 1;
+                  return (
+                    <div
+                      key={ln}
+                      className={`code-gutter-line ${errorLines.has(ln) ? 'error' : ''}`}
+                    >
+                      {ln}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="code-editor-stage">
+                <pre className="code-highlight-layer" aria-hidden="true">
+                  {highlightedLines.map((nodes, idx) => {
+                    const ln = idx + 1;
+                    return (
+                      <div key={ln} className={`code-hl-line ${errorLines.has(ln) ? 'error' : ''}`}>
+                        {nodes}
+                      </div>
+                    );
+                  })}
+                </pre>
+                <textarea
+                  className="code-textarea"
+                  value={activeFile?.content ?? ''}
+                  wrap="off"
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  onChange={(e) => {
+                    if (activeFile) onUpdateFileContent(activeFile.id, e.target.value);
+                  }}
+                  onScroll={handleTextareaScroll}
+                  onKeyDown={handleKeyDown}
+                  aria-label="HDL コード入力"
+                />
+              </div>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Diagnostics Strip */}

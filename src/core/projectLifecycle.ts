@@ -1,4 +1,5 @@
 import type { CloudSyncStatus } from './cloudSync';
+import { parseHdlProject } from './parser';
 import type { DigitalProject, InputMode } from './types';
 
 export type NewProjectChoice = 'save_cloud' | 'save_local' | 'discard' | 'cancel';
@@ -7,6 +8,262 @@ export interface NewProjectGuardParams {
   syncStatus: CloudSyncStatus;
   linkedProjectId: string | null;
   isPristineBlank: boolean;
+}
+
+export interface ModuleRemovalResult {
+  project: DigitalProject;
+  removed: boolean;
+  removedFile: boolean;
+}
+
+/**
+ * Replace comments (`//...`, `/*...*\/`) and double-quoted string literals with
+ * spaces while preserving exact string length and newline positions.
+ */
+function maskCommentsAndStrings(source: string): string {
+  const chars = source.split('');
+  const n = chars.length;
+  let i = 0;
+  while (i < n) {
+    if (chars[i] === '/' && chars[i + 1] === '/') {
+      chars[i] = ' ';
+      chars[i + 1] = ' ';
+      i += 2;
+      while (i < n && chars[i] !== '\n') {
+        chars[i] = ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (chars[i] === '/' && chars[i + 1] === '*') {
+      chars[i] = ' ';
+      chars[i + 1] = ' ';
+      i += 2;
+      while (i < n && !(chars[i] === '*' && chars[i + 1] === '/')) {
+        if (chars[i] !== '\n') chars[i] = ' ';
+        i += 1;
+      }
+      if (i < n) {
+        chars[i] = ' ';
+        chars[i + 1] = ' ';
+        i += 2;
+      }
+      continue;
+    }
+    if (chars[i] === '"') {
+      chars[i] = ' ';
+      i += 1;
+      while (i < n && chars[i] !== '"') {
+        if (chars[i] === '\\' && i + 1 < n) {
+          chars[i] = ' ';
+          if (chars[i + 1] !== '\n') chars[i + 1] = ' ';
+          i += 2;
+          continue;
+        }
+        if (chars[i] !== '\n') chars[i] = ' ';
+        i += 1;
+      }
+      if (i < n) {
+        chars[i] = ' ';
+        i += 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return chars.join('');
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Surgically remove a single `module` / `interface` / `package` declaration block
+ * from a source file while preserving all other declarations.
+ */
+export function removeDeclarationBlock(
+  source: string,
+  kind: 'module' | 'interface' | 'package',
+  name: string,
+): { nextContent: string; removed: boolean } {
+  const masked = maskCommentsAndStrings(source);
+  const startRe = new RegExp(
+    `\\b${kind}\\s+(?:(?:automatic|static)\\s+)?${escapeRegExp(name)}\\b`,
+    'g',
+  );
+  const startMatch = startRe.exec(masked);
+  if (!startMatch) {
+    return { nextContent: source, removed: false };
+  }
+
+  const endRe = new RegExp(`\\bend${kind}\\b(?:\\s*:\\s*[A-Za-z_]\\w*)?`, 'g');
+  endRe.lastIndex = startMatch.index + startMatch[0].length;
+  const endMatch = endRe.exec(masked);
+  if (!endMatch) {
+    return { nextContent: source, removed: false };
+  }
+
+  // Expand to include leading horizontal whitespace on the opening line and trailing newline(s)
+  let cutStart = startMatch.index;
+  while (cutStart > 0 && (source[cutStart - 1] === ' ' || source[cutStart - 1] === '\t')) {
+    cutStart -= 1;
+  }
+  let cutEnd = endMatch.index + endMatch[0].length;
+  while (cutEnd < source.length && (source[cutEnd] === ' ' || source[cutEnd] === '\t')) {
+    cutEnd += 1;
+  }
+  if (source[cutEnd] === '\r') cutEnd += 1;
+  if (source[cutEnd] === '\n') cutEnd += 1;
+
+  const combined = `${source.slice(0, cutStart)}${source.slice(cutEnd)}`;
+  const cleaned = combined.replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
+  return { nextContent: cleaned, removed: true };
+}
+
+function isEffectivelyEmptySource(source: string): boolean {
+  const masked = maskCommentsAndStrings(source);
+  const withoutTimescale = masked.replace(/`timescale[^\n]*/g, '');
+  return withoutTimescale.trim().length === 0;
+}
+
+/**
+ * Remove a file from the project (including the last remaining file so the user
+ * can reach the empty "Create New HDL" state cleanly, matching Logic & Analog).
+ */
+export function removeFileFromProject(project: DigitalProject, fileId: string): DigitalProject {
+  const idx = project.files.findIndex((f) => f.id === fileId);
+  if (idx === -1) return project;
+
+  const rest = project.files.filter((f) => f.id !== fileId);
+  if (rest.length === 0) {
+    return {
+      ...project,
+      files: [],
+      activeFileId: '',
+      topModule: '',
+    };
+  }
+
+  const nextActiveId =
+    project.activeFileId === fileId
+      ? (rest[Math.min(idx, rest.length - 1)]?.id ?? rest[0].id)
+      : project.activeFileId;
+
+  let nextTop = project.topModule;
+  if (nextTop) {
+    try {
+      const parsed = parseHdlProject(rest);
+      if (!parsed.moduleOrder.includes(nextTop)) {
+        nextTop = '';
+      }
+    } catch {
+      nextTop = '';
+    }
+  }
+
+  return {
+    ...project,
+    files: rest,
+    activeFileId: nextActiveId,
+    topModule: nextTop,
+  };
+}
+
+/**
+ * Delete a module (or interface) directly from the Module Hierarchy tree.
+ * - If the owning file only defines this module, deletes the whole file.
+ * - If multiple declarations share the file, removes only this module block.
+ */
+export function removeModuleFromProject(
+  project: DigitalProject,
+  moduleName: string,
+  fileId?: string,
+): ModuleRemovalResult {
+  const owner =
+    (fileId ? project.files.find((f) => f.id === fileId) : undefined) ??
+    project.files.find((f) => {
+      const masked = maskCommentsAndStrings(f.content);
+      const re = new RegExp(
+        `\\b(?:module|interface)\\s+(?:(?:automatic|static)\\s+)?${escapeRegExp(moduleName)}\\b`,
+      );
+      return re.test(masked);
+    });
+
+  if (!owner) {
+    return { project, removed: false, removedFile: false };
+  }
+
+  let attempt = removeDeclarationBlock(owner.content, 'module', moduleName);
+  if (!attempt.removed) {
+    attempt = removeDeclarationBlock(owner.content, 'interface', moduleName);
+  }
+  if (!attempt.removed) {
+    return { project, removed: false, removedFile: false };
+  }
+
+  if (isEffectivelyEmptySource(attempt.nextContent)) {
+    return {
+      project: removeFileFromProject(project, owner.id),
+      removed: true,
+      removedFile: true,
+    };
+  }
+
+  const nextFiles = project.files.map((f) =>
+    f.id === owner.id ? { ...f, content: attempt.nextContent } : f,
+  );
+  const nextTop = project.topModule === moduleName ? '' : project.topModule;
+  return {
+    project: {
+      ...project,
+      files: nextFiles,
+      topModule: nextTop,
+    },
+    removed: true,
+    removedFile: false,
+  };
+}
+
+/**
+ * Delete a package or header entry from the Module Hierarchy tree.
+ */
+export function removePackageOrHeaderFromProject(
+  project: DigitalProject,
+  entry: { name: string; fileId: string; kind: 'package' | 'header' },
+): ModuleRemovalResult {
+  const owner = project.files.find((f) => f.id === entry.fileId);
+  if (!owner) {
+    return { project, removed: false, removedFile: false };
+  }
+
+  if (entry.kind === 'header') {
+    return {
+      project: removeFileFromProject(project, owner.id),
+      removed: true,
+      removedFile: true,
+    };
+  }
+
+  const attempt = removeDeclarationBlock(owner.content, 'package', entry.name);
+  if (!attempt.removed || isEffectivelyEmptySource(attempt.nextContent)) {
+    return {
+      project: removeFileFromProject(project, owner.id),
+      removed: true,
+      removedFile: true,
+    };
+  }
+
+  return {
+    project: {
+      ...project,
+      files: project.files.map((f) =>
+        f.id === owner.id ? { ...f, content: attempt.nextContent } : f,
+      ),
+    },
+    removed: true,
+    removedFile: false,
+  };
 }
 
 /**

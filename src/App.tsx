@@ -7,10 +7,14 @@ import { TopBar } from './components/TopBar';
 import { VisualizerCanvas } from './components/VisualizerCanvas';
 import { WaveformDock } from './components/WaveformDock';
 import { buildFeedbackIssueUrl } from './core/feedback';
+import type { DigitalPackageEntry } from './core/moduleTree';
 import { parseHdlProject } from './core/parser';
 import {
   createBlankDigitalProject,
   NewProjectChoice,
+  removeFileFromProject,
+  removeModuleFromProject,
+  removePackageOrHeaderFromProject,
   shouldConfirmBeforeNewProject,
 } from './core/projectLifecycle';
 import { createProjectFromSample } from './core/samples';
@@ -38,13 +42,13 @@ function loadInitialProject(): DigitalProject {
     const raw = window.localStorage.getItem(STORAGE_PROJECT_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<DigitalProject>;
-      if (parsed && Array.isArray(parsed.files) && parsed.files.length > 0) {
+      if (parsed && Array.isArray(parsed.files)) {
         const savedInput = window.localStorage.getItem(STORAGE_INPUT_MODE_KEY) as InputMode | null;
         return {
           version: 1,
           name: parsed.name || 'Untitled Digital Project',
           topModule: parsed.topModule || '',
-          activeFileId: parsed.activeFileId || parsed.files[0].id,
+          activeFileId: parsed.activeFileId || parsed.files[0]?.id || '',
           files: parsed.files,
           watchedSignals: Array.isArray(parsed.watchedSignals) ? parsed.watchedSignals : [],
           settings: {
@@ -147,6 +151,16 @@ export const App: React.FC = () => {
 
   const runSimForProject = useCallback(
     async (targetProj: DigitalProject, silentToast = false) => {
+      if (targetProj.files.length === 0) {
+        runSeqRef.current += 1;
+        setIsSimulating(false);
+        setIsPlaying(false);
+        setSimResult(null);
+        if (!silentToast) {
+          notify('シミュレーションする HDL ファイルがありません');
+        }
+        return;
+      }
       if (!engineRef.current) engineRef.current = createSimEngineClient();
       const runId = ++runSeqRef.current;
       setIsSimulating(true);
@@ -202,7 +216,9 @@ export const App: React.FC = () => {
   // Initialize Web Worker engine and run initial simulation (React StrictMode safe)
   useEffect(() => {
     engineRef.current = createSimEngineClient();
-    void runSimForProject(initialProjectRef.current, true);
+    if (initialProjectRef.current.files.length > 0) {
+      void runSimForProject(initialProjectRef.current, true);
+    }
     return () => {
       engineRef.current?.dispose();
       engineRef.current = null;
@@ -325,34 +341,73 @@ export const App: React.FC = () => {
 
   const handleAddFile = () => {
     const idx = project.files.length + 1;
-    const name = window.prompt('新規ファイル名 (.sv / .v / .svh)', `module_${idx}.sv`);
+    const defaultName = project.files.length === 0 ? 'top.sv' : `module_${idx}.sv`;
+    const name = window.prompt('新規ファイル名 (.sv / .v / .svh)', defaultName);
     if (!name || !name.trim()) return;
     const clean = name.trim();
     const id = `file_${Date.now()}`;
+    const modName = clean.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]/g, '_') || `module_${idx}`;
     const newFile: HdlSourceFile = {
       id,
       name: clean,
-      content: `module ${clean.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]/g, '_')} (\n  input  logic clk,\n  input  logic rst_n\n);\n\nendmodule\n`,
+      content: `module ${modName} (\n  input  logic clk,\n  input  logic rst_n\n);\n\nendmodule\n`,
     };
     setIsPristineBlank(false);
     setProject((prev) => ({
       ...prev,
       activeFileId: id,
+      topModule: prev.topModule || modName,
       files: [...prev.files, newFile],
     }));
   };
 
   const handleDeleteFile = (id: string) => {
     setIsPristineBlank(false);
-    setProject((prev) => {
-      const rest = prev.files.filter((f) => f.id !== id);
-      if (rest.length === 0) return prev;
-      return {
-        ...prev,
-        files: rest,
-        activeFileId: prev.activeFileId === id ? rest[0].id : prev.activeFileId,
-      };
-    });
+    const next = removeFileFromProject(project, id);
+    setProject(next);
+    if (next.files.length === 0) {
+      setIsPlaying(false);
+      setSimResult(null);
+    }
+  };
+
+  const handleDeleteModule = (moduleName: string, fileId?: string) => {
+    const res = removeModuleFromProject(project, moduleName, fileId);
+    if (!res.removed) return;
+    setIsPristineBlank(false);
+    setProject(res.project);
+    if (res.project.files.length === 0) {
+      setIsPlaying(false);
+      setSimResult(null);
+    }
+    notify(`モジュール "${moduleName}" を削除しました`);
+  };
+
+  const handleDeletePackage = (entry: DigitalPackageEntry) => {
+    const res = removePackageOrHeaderFromProject(project, entry);
+    if (!res.removed) return;
+    setIsPristineBlank(false);
+    setProject(res.project);
+    if (res.project.files.length === 0) {
+      setIsPlaying(false);
+      setSimResult(null);
+    }
+    notify(`"${entry.name}" を削除しました`);
+  };
+
+  const handleCreateStarterTemplate = () => {
+    const starter = createBlankDigitalProject(project.settings.inputMode);
+    const next: DigitalProject = {
+      ...project,
+      topModule: starter.topModule,
+      activeFileId: starter.activeFileId,
+      files: starter.files,
+      watchedSignals: starter.watchedSignals,
+    };
+    setIsPristineBlank(false);
+    setProject(next);
+    setView('process');
+    void runSimForProject(next, false);
   };
 
   const handleUploadFiles = (fileList: FileList) => {
@@ -479,7 +534,11 @@ export const App: React.FC = () => {
       onUpdateFileContent={handleUpdateFileContent}
       onAddFile={handleAddFile}
       onDeleteFile={handleDeleteFile}
+      onDeleteModule={handleDeleteModule}
+      onDeletePackage={handleDeletePackage}
       onUploadFiles={handleUploadFiles}
+      onSelectSample={handleSelectSample}
+      onCreateStarterTemplate={handleCreateStarterTemplate}
       topModule={project.topModule || simResult?.elaborated?.topModule || ''}
       availableModules={availableModules}
       onChangeTopModule={(top) => setProject((p) => ({ ...p, topModule: top }))}
@@ -534,6 +593,7 @@ export const App: React.FC = () => {
         }))
       }
       onExportVcd={handleExportVcd}
+      onNotify={notify}
       height={isCompact ? 9999 : dockHeight}
       onResizeHeight={setDockHeight}
     />
