@@ -205,6 +205,76 @@ function drawEdge(
     return;
   }
 
+  // Rounded-corner orthogonal polyline (used for hierarchy output return lanes)
+  if (edge.waypoints && edge.waypoints.length >= 2) {
+    const pts = edge.waypoints;
+    const radius = 8;
+    if (edge.isReturn && !isHot) {
+      stroke = '#475569';
+      ctx.strokeStyle = stroke;
+    }
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1];
+      const curr = pts[i];
+      const next = pts[i + 1];
+      const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+      const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
+      const r = Math.min(radius, d1 * 0.45, d2 * 0.45);
+      if (r < 0.5) {
+        ctx.lineTo(curr.x, curr.y);
+        continue;
+      }
+      const xBefore = curr.x - ((curr.x - prev.x) / d1) * r;
+      const yBefore = curr.y - ((curr.y - prev.y) / d1) * r;
+      const xAfter = curr.x + ((next.x - curr.x) / d2) * r;
+      const yAfter = curr.y + ((next.y - curr.y) / d2) * r;
+      ctx.lineTo(xBefore, yBefore);
+      ctx.quadraticCurveTo(curr.x, curr.y, xAfter, yAfter);
+    }
+    const last = pts[pts.length - 1];
+    const prevLast = pts[pts.length - 2];
+    ctx.lineTo(last.x, last.y);
+    ctx.stroke();
+
+    const arrowAngle = Math.atan2(last.y - prevLast.y, last.x - prevLast.x);
+    drawArrowHead(ctx, last.x, last.y, arrowAngle, 7, stroke);
+
+    // Subtle signal pill on the longest horizontal return leg
+    if (edge.label && edge.isReturn) {
+      let bestMid: { x: number; y: number } | null = null;
+      let bestLen = 68;
+      for (let i = 0; i < pts.length - 1; i++) {
+        if (Math.abs(pts[i].y - pts[i + 1].y) < 0.5) {
+          const segLen = Math.abs(pts[i + 1].x - pts[i].x);
+          if (segLen > bestLen) {
+            bestLen = segLen;
+            bestMid = { x: (pts[i].x + pts[i + 1].x) / 2, y: pts[i].y };
+          }
+        }
+      }
+      if (bestMid) {
+        ctx.shadowBlur = 0;
+        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        const txt = edge.label.length > 18 ? `${edge.label.slice(0, 16)}…` : edge.label;
+        const tw = ctx.measureText(txt).width + 8;
+        drawRoundedRect(ctx, bestMid.x - tw / 2, bestMid.y - 7.5, tw, 15, 4);
+        ctx.fillStyle = isHot ? 'rgba(14, 165, 233, 0.25)' : 'rgba(15, 23, 42, 0.92)';
+        ctx.fill();
+        ctx.strokeStyle = isHot ? '#38bdf8' : '#334155';
+        ctx.lineWidth = 0.9;
+        ctx.stroke();
+        ctx.fillStyle = isHot ? '#e0f2fe' : '#94a3b8';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(txt, bestMid.x, bestMid.y);
+      }
+    }
+    ctx.restore();
+    return;
+  }
+
   // Smooth cubic Bezier for hierarchy & process dataflow
   const dx = edge.toX - edge.fromX;
   const bend = Math.max(36, Math.abs(dx) * 0.42);

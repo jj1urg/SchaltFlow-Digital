@@ -43,6 +43,10 @@ export interface GraphEdge {
   fsmEdge?: FsmTransitionEdge;
   curveOffset?: number;
   isSelfLoop?: boolean;
+  /** Optional orthogonal/detour polyline waypoints (includes start & end points) */
+  waypoints?: Point[];
+  /** True for child->parent output return edges in hierarchy view */
+  isReturn?: boolean;
 }
 
 export interface VisualGraph {
@@ -54,7 +58,7 @@ export interface VisualGraph {
   emptyReason?: string;
 }
 
-function computeBounds(nodes: BoxNode[]): VisualGraph['bounds'] {
+function computeBounds(nodes: BoxNode[], edges: GraphEdge[] = []): VisualGraph['bounds'] {
   if (nodes.length === 0) {
     return { minX: 0, minY: 0, maxX: 600, maxY: 400 };
   }
@@ -67,6 +71,15 @@ function computeBounds(nodes: BoxNode[]): VisualGraph['bounds'] {
     minY = Math.min(minY, n.y - 40);
     maxX = Math.max(maxX, n.x + n.w + 40);
     maxY = Math.max(maxY, n.y + n.h + 40);
+  }
+  for (const e of edges) {
+    if (!e.waypoints) continue;
+    for (const pt of e.waypoints) {
+      minX = Math.min(minX, pt.x - 28);
+      minY = Math.min(minY, pt.y - 28);
+      maxX = Math.max(maxX, pt.x + 28);
+      maxY = Math.max(maxY, pt.y + 28);
+    }
   }
   return { minX, minY, maxX, maxY };
 }
@@ -98,7 +111,9 @@ export function buildHierarchyLayout(elab: ElaboratedDesign): VisualGraph {
   visit(elab.rootPath, 0);
 
   const nodeByPath = new Map<string, BoxNode>();
-  const colGap = 330;
+  const boxWidth = 240;
+  const colGap = 360;
+  const interColSpace = colGap - boxWidth;
   const rowGap = 36;
 
   levels.forEach((levelInsts, depth) => {
@@ -108,7 +123,7 @@ export function buildHierarchyLayout(elab: ElaboratedDesign): VisualGraph {
       const inPorts = inst.ports.filter((p) => p.direction === 'input' || p.direction === 'inout');
       const outPorts = inst.ports.filter((p) => p.direction === 'output');
       const maxRows = Math.max(inPorts.length, outPorts.length, 1);
-      const w = 240;
+      const w = boxWidth;
       const h = Math.max(92, 54 + maxRows * 24 + 14);
 
       const portPositions: { port: ElaboratedPort; x: number; y: number }[] = [];
@@ -143,11 +158,16 @@ export function buildHierarchyLayout(elab: ElaboratedDesign): VisualGraph {
       };
       nodes.push(box);
       nodeByPath.set(inst.path, box);
-      curY += h + rowGap;
+      // Reserve clean vertical corridor below each box for its output return lanes
+      const returnLaneReserve = outPorts.length > 0 ? outPorts.length * 18 + 20 : 0;
+      curY += h + rowGap + returnLaneReserve;
     }
   });
 
-  // Connect parent instance -> child instance ports
+  // Connect parent instance <-> child instance ports:
+  // - Inputs flow forward from parent right edge -> child left edge
+  // - Outputs return from child right edge -> clean detour below child -> parent right edge
+  //   so wires never cut across any module box body.
   for (const inst of elab.instances) {
     if (!inst.parentPath) continue;
     const parentBox = nodeByPath.get(inst.parentPath);
@@ -155,8 +175,13 @@ export function buildHierarchyLayout(elab: ElaboratedDesign): VisualGraph {
     if (!parentBox || !childBox) continue;
 
     if (childBox.ports && childBox.ports.length > 0) {
-      childBox.ports.forEach((pp, idx) => {
-        const py = parentBox.y + 50 + Math.min(parentBox.h - 62, idx * 18);
+      const inPortEntries = childBox.ports.filter((pp) => pp.port.direction !== 'output');
+      const outPortEntries = childBox.ports.filter((pp) => pp.port.direction === 'output');
+
+      inPortEntries.forEach((pp, idx) => {
+        const span = Math.max(12, parentBox.h - 68);
+        const step = inPortEntries.length > 1 ? Math.min(18, span / (inPortEntries.length - 1)) : 0;
+        const py = parentBox.y + 46 + idx * step;
         edges.push({
           id: `he:${inst.path}:${pp.port.name}`,
           fromX: parentBox.x + parentBox.w,
@@ -166,6 +191,63 @@ export function buildHierarchyLayout(elab: ElaboratedDesign): VisualGraph {
           kind: 'hier',
           label: pp.port.connectedExpr || pp.port.name,
           signalPath: pp.port.signalPath,
+        });
+      });
+
+      const parentRight = parentBox.x + parentBox.w;
+      const childRight = childBox.x + childBox.w;
+      const parentMinY = parentBox.y + 44;
+      const parentMaxY = parentBox.y + parentBox.h - 14;
+      const maxStubOffset = Math.max(16, interColSpace - 28);
+
+      outPortEntries.forEach((pp, outIdx) => {
+        const stubStep =
+          outPortEntries.length > 1
+            ? Math.min(14, (maxStubOffset - 16) / (outPortEntries.length - 1))
+            : 0;
+        const rightStubX = Math.round(childRight + 18 + outIdx * stubStep);
+        const channelY = Math.round(childBox.y + childBox.h + 18 + outIdx * 18);
+
+        let waypoints: Point[];
+        let toY: number;
+
+        if (channelY >= parentMinY && channelY <= parentMaxY) {
+          // Direct clean horizontal entry into the lower-right side of parentBox
+          toY = channelY;
+          waypoints = [
+            { x: childRight, y: pp.y },
+            { x: rightStubX, y: pp.y },
+            { x: rightStubX, y: channelY },
+            { x: parentRight, y: toY },
+          ];
+        } else {
+          // Turn up cleanly inside the inter-column gap between parentBox and childBox
+          const reverseIdx = outPortEntries.length - 1 - outIdx;
+          toY = Math.max(parentMinY, Math.min(parentMaxY, parentMaxY - reverseIdx * 14));
+          const gapTurnX = Math.round(
+            parentRight + Math.min(interColSpace - 20, 26 + outIdx * stubStep),
+          );
+          waypoints = [
+            { x: childRight, y: pp.y },
+            { x: rightStubX, y: pp.y },
+            { x: rightStubX, y: channelY },
+            { x: gapTurnX, y: channelY },
+            { x: gapTurnX, y: toY },
+            { x: parentRight, y: toY },
+          ];
+        }
+
+        edges.push({
+          id: `he:${inst.path}:${pp.port.name}`,
+          fromX: childRight,
+          fromY: pp.y,
+          toX: parentRight,
+          toY,
+          kind: 'hier',
+          label: pp.port.connectedExpr || pp.port.name,
+          signalPath: pp.port.signalPath,
+          waypoints,
+          isReturn: true,
         });
       });
     } else {
@@ -184,7 +266,7 @@ export function buildHierarchyLayout(elab: ElaboratedDesign): VisualGraph {
     view: 'hierarchy',
     nodes,
     edges,
-    bounds: computeBounds(nodes),
+    bounds: computeBounds(nodes, edges),
   };
 }
 
