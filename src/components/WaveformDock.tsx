@@ -31,6 +31,11 @@ import {
   sampleAnalogValueAtTime,
   type WaveformDisplayMode,
 } from '../core/waveformAnalog';
+import {
+  computeWaveformLongPressPan,
+  computeWaveformTwoFingerTransform,
+  hasMovedPastThreshold,
+} from '../core/waveformTouch';
 
 interface WaveformDockProps {
   trace: SimTrace | null;
@@ -126,8 +131,14 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const [svgSize, setSvgSize] = useState({ width: 640, height: 180 });
   const [scrollLeft, setScrollLeft] = useState(0);
+  const [touchPanMode, setTouchPanMode] = useState<'longpress-pan' | 'two-finger' | null>(null);
   const scrubbingRef = useRef(false);
   const syncingScrollRef = useRef(false);
+  const timeZoomRef = useRef(timeZoom);
+  const svgSizeRef = useRef(svgSize);
+  const pendingScrollLeftRef = useRef<number | null>(null);
+  const updateScrubRef = useRef<(clientX: number) => void>(() => {});
+  const syncVerticalRef = useRef<() => void>(() => {});
 
   // Close signal context menu on outside click/tap or Escape
   useEffect(() => {
@@ -351,6 +362,237 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
     const x = clientX - rect.left + el.scrollLeft;
     onChangeTime(xToTime(x));
   };
+
+  timeZoomRef.current = timeZoom;
+  svgSizeRef.current = svgSize;
+  updateScrubRef.current = updateScrubFromClientX;
+  syncVerticalRef.current = () => syncVerticalScroll('canvas');
+
+  // Apply deferred scrollLeft after pinch-zoom updates SVG plotWidth
+  useEffect(() => {
+    const pending = pendingScrollLeftRef.current;
+    if (pending === null) return;
+    pendingScrollLeftRef.current = null;
+    const el = waveAreaRef.current;
+    if (el) {
+      el.scrollLeft = pending;
+      setScrollLeft(el.scrollLeft);
+    }
+  }, [plotWidth]);
+
+  // Mobile/touch gesture handler for zoomed waveform canvas:
+  // - 1-finger tap / immediate horizontal drag: move cursor (time-travel)
+  // - 1-finger long-press (~320ms) + drag: pan zoomed waveform horizontally/vertically
+  // - 2-finger drag / pinch: pan zoomed waveform & pinch-zoom around midpoint
+  useEffect(() => {
+    const el = waveAreaRef.current;
+    if (!el) return;
+
+    type TouchGesture =
+      | { kind: 'idle' }
+      | {
+          kind: 'pending';
+          touchId: number;
+          startX: number;
+          startY: number;
+          startScrollLeft: number;
+          startScrollTop: number;
+          timerId: number;
+        }
+      | { kind: 'scrub'; touchId: number }
+      | {
+          kind: 'longpress-pan';
+          touchId: number;
+          startX: number;
+          startY: number;
+          startScrollLeft: number;
+          startScrollTop: number;
+        }
+      | {
+          kind: 'two-finger';
+          startMidX: number;
+          startMidY: number;
+          startDist: number;
+          startZoom: number;
+          startScrollLeft: number;
+          startScrollTop: number;
+        };
+
+    let gesture: TouchGesture = { kind: 'idle' };
+
+    const clearPendingTimer = () => {
+      if (gesture.kind === 'pending') {
+        window.clearTimeout(gesture.timerId);
+      }
+    };
+
+    const findTouch = (list: TouchList, id: number): Touch | null => {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].identifier === id) return list[i];
+      }
+      return null;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        clearPendingTimer();
+        e.preventDefault();
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        gesture = {
+          kind: 'two-finger',
+          startMidX: (t0.clientX + t1.clientX) / 2,
+          startMidY: (t0.clientY + t1.clientY) / 2,
+          startDist: Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY),
+          startZoom: timeZoomRef.current,
+          startScrollLeft: el.scrollLeft,
+          startScrollTop: el.scrollTop,
+        };
+        setTouchPanMode('two-finger');
+        return;
+      }
+
+      if (e.touches.length === 1) {
+        clearPendingTimer();
+        const t = e.touches[0];
+        const touchId = t.identifier;
+        const startX = t.clientX;
+        const startY = t.clientY;
+        const startScrollLeft = el.scrollLeft;
+        const startScrollTop = el.scrollTop;
+        const timerId = window.setTimeout(() => {
+          if (gesture.kind === 'pending' && gesture.touchId === touchId) {
+            gesture = {
+              kind: 'longpress-pan',
+              touchId,
+              startX,
+              startY,
+              startScrollLeft,
+              startScrollTop,
+            };
+            setTouchPanMode('longpress-pan');
+            if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+              navigator.vibrate(12);
+            }
+          }
+        }, 320);
+        gesture = {
+          kind: 'pending',
+          touchId,
+          startX,
+          startY,
+          startScrollLeft,
+          startScrollTop,
+          timerId,
+        };
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (gesture.kind === 'two-finger' && e.touches.length >= 2) {
+        e.preventDefault();
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        const rect = el.getBoundingClientRect();
+        const res = computeWaveformTwoFingerTransform({
+          startMidX: gesture.startMidX,
+          currentMidX: midX,
+          startDist: gesture.startDist,
+          currentDist: dist,
+          startZoom: gesture.startZoom,
+          startScrollLeft: gesture.startScrollLeft,
+          containerLeft: rect.left,
+          containerWidth: svgSizeRef.current.width,
+        });
+        pendingScrollLeftRef.current = res.nextScrollLeft;
+        setTimeZoom(res.nextZoom);
+        el.scrollLeft = res.nextScrollLeft;
+        setScrollLeft(res.nextScrollLeft);
+        el.scrollTop = Math.max(0, gesture.startScrollTop - (midY - gesture.startMidY));
+        syncVerticalRef.current();
+        return;
+      }
+
+      if (gesture.kind === 'longpress-pan') {
+        const t = findTouch(e.touches, gesture.touchId) ?? e.touches[0];
+        if (!t) return;
+        e.preventDefault();
+        const maxScrollLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+        const nextLeft = computeWaveformLongPressPan({
+          startX: gesture.startX,
+          currentX: t.clientX,
+          startScrollLeft: gesture.startScrollLeft,
+          maxScrollLeft,
+        });
+        el.scrollLeft = nextLeft;
+        setScrollLeft(nextLeft);
+        el.scrollTop = Math.max(0, gesture.startScrollTop - (t.clientY - gesture.startY));
+        syncVerticalRef.current();
+        return;
+      }
+
+      if (gesture.kind === 'pending') {
+        const t = findTouch(e.touches, gesture.touchId);
+        if (!t) return;
+        if (hasMovedPastThreshold(gesture.startX, gesture.startY, t.clientX, t.clientY, 8)) {
+          clearPendingTimer();
+          const dx = Math.abs(t.clientX - gesture.startX);
+          const dy = Math.abs(t.clientY - gesture.startY);
+          if (dy > dx * 1.4) {
+            // Vertical scroll through signal rows
+            gesture = { kind: 'idle' };
+            return;
+          }
+          e.preventDefault();
+          gesture = { kind: 'scrub', touchId: t.identifier };
+          updateScrubRef.current(t.clientX);
+        }
+        return;
+      }
+
+      if (gesture.kind === 'scrub') {
+        const t = findTouch(e.touches, gesture.touchId) ?? e.touches[0];
+        if (!t) return;
+        e.preventDefault();
+        updateScrubRef.current(t.clientX);
+      }
+    };
+
+    const onTouchEndOrCancel = (e: TouchEvent) => {
+      if (gesture.kind === 'pending') {
+        clearPendingTimer();
+        if (e.type === 'touchend') {
+          updateScrubRef.current(gesture.startX);
+        }
+        gesture = { kind: 'idle' };
+        setTouchPanMode(null);
+        return;
+      }
+
+      if (e.touches.length === 0) {
+        gesture = { kind: 'idle' };
+        setTouchPanMode(null);
+      } else if (gesture.kind === 'two-finger' && e.touches.length < 2) {
+        gesture = { kind: 'idle' };
+        setTouchPanMode(null);
+      }
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: false });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEndOrCancel);
+    el.addEventListener('touchcancel', onTouchEndOrCancel);
+    return () => {
+      clearPendingTimer();
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEndOrCancel);
+      el.removeEventListener('touchcancel', onTouchEndOrCancel);
+    };
+  }, [tab, hasTrace]);
 
   const handleCopyConsole = async () => {
     if (!trace || trace.console.length === 0) return;
@@ -813,91 +1055,214 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
           </div>
 
           {/* Right 1:1 Pixel SVG Waveform Canvas */}
-          <div
-            className="wave-canvas-col"
-            ref={waveAreaRef}
-            onScroll={(e) => {
-              syncVerticalScroll('canvas');
-              setScrollLeft(e.currentTarget.scrollLeft);
-            }}
-            onPointerDown={(e) => {
-              scrubbingRef.current = true;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              updateScrubFromClientX(e.clientX);
-            }}
-            onPointerMove={(e) => {
-              if (!scrubbingRef.current) return;
-              updateScrubFromClientX(e.clientX);
-            }}
-            onPointerUp={() => {
-              scrubbingRef.current = false;
-            }}
-          >
-            <svg
-              width={plotWidth}
-              height={totalHeight}
-              viewBox={`0 0 ${plotWidth} ${totalHeight}`}
-              className="wave-svg"
+          <div className="wave-canvas-host">
+            {touchPanMode && (
+              <div className="wave-touch-badge" role="status">
+                {touchPanMode === 'two-finger'
+                  ? `↔ 2本指パン / ズーム (${timeZoom.toFixed(1)}×)`
+                  : '↔ 横スクロール中（ドラッグで移動）'}
+              </div>
+            )}
+            {!touchPanMode && timeZoom > 1 && (
+              <div className="wave-touch-hint">2本指ドラッグ / 長押しドラッグで左右移動</div>
+            )}
+            <div
+              className={`wave-canvas-col ${touchPanMode ? 'panning' : ''}`}
+              ref={waveAreaRef}
+              onScroll={(e) => {
+                syncVerticalScroll('canvas');
+                setScrollLeft(e.currentTarget.scrollLeft);
+              }}
+              onPointerDown={(e) => {
+                if (e.pointerType === 'touch') return;
+                scrubbingRef.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                updateScrubFromClientX(e.clientX);
+              }}
+              onPointerMove={(e) => {
+                if (e.pointerType === 'touch' || !scrubbingRef.current) return;
+                updateScrubFromClientX(e.clientX);
+              }}
+              onPointerUp={(e) => {
+                if (e.pointerType === 'touch') return;
+                scrubbingRef.current = false;
+              }}
             >
-              {/* Grid & Time Axis */}
-              <rect x={0} y={0} width={plotWidth} height={AXIS_H} fill="#0b1220" />
-              {ticks.map((t) => {
-                const x = timeToX(t);
-                const nearRightEdge = x > plotWidth - 52;
-                return (
-                  <g key={t}>
-                    <line
-                      x1={x}
-                      y1={AXIS_H}
-                      x2={x}
-                      y2={totalHeight}
-                      stroke="#1e293b"
-                      strokeWidth={1}
-                    />
-                    <text
-                      x={nearRightEdge ? x - 4 : x + 3}
-                      y={16}
-                      textAnchor={nearRightEdge ? 'end' : 'start'}
-                      fill="#94a3b8"
-                      fontSize={10}
-                      fontFamily="ui-monospace, Menlo, monospace"
-                    >
-                      {endTime >= 1000 ? formatSimTime(t) : t}
-                    </text>
-                  </g>
-                );
-              })}
+              <svg
+                width={plotWidth}
+                height={totalHeight}
+                viewBox={`0 0 ${plotWidth} ${totalHeight}`}
+                className="wave-svg"
+              >
+                {/* Grid & Time Axis */}
+                <rect x={0} y={0} width={plotWidth} height={AXIS_H} fill="#0b1220" />
+                {ticks.map((t) => {
+                  const x = timeToX(t);
+                  const nearRightEdge = x > plotWidth - 52;
+                  return (
+                    <g key={t}>
+                      <line
+                        x1={x}
+                        y1={AXIS_H}
+                        x2={x}
+                        y2={totalHeight}
+                        stroke="#1e293b"
+                        strokeWidth={1}
+                      />
+                      <text
+                        x={nearRightEdge ? x - 4 : x + 3}
+                        y={16}
+                        textAnchor={nearRightEdge ? 'end' : 'start'}
+                        fill="#94a3b8"
+                        fontSize={10}
+                        fontFamily="ui-monospace, Menlo, monospace"
+                      >
+                        {endTime >= 1000 ? formatSimTime(t) : t}
+                      </text>
+                    </g>
+                  );
+                })}
 
-              {/* Signal Waveforms */}
-              {rowLayouts.map(
-                ({ sig, mode, overrideRadix, topY, rowHeight, useSigned, analog }) => {
-                  const yHi = topY + 6;
-                  const yMid = topY + rowHeight / 2;
-                  const yLo = topY + rowHeight - 6;
-                  const list = trace.changes[sig.path] ?? [];
+                {/* Signal Waveforms */}
+                {rowLayouts.map(
+                  ({ sig, mode, overrideRadix, topY, rowHeight, useSigned, analog }) => {
+                    const yHi = topY + 6;
+                    const yMid = topY + rowHeight / 2;
+                    const yLo = topY + rowHeight - 6;
+                    const list = trace.changes[sig.path] ?? [];
 
-                  if (mode !== 'bus' && analog) {
-                    const strokeColor = mode === 'analog-linear' ? '#34d399' : '#38bdf8';
-                    const fillColor =
-                      mode === 'analog-linear'
-                        ? 'rgba(52, 211, 153, 0.14)'
-                        : 'rgba(56, 189, 248, 0.13)';
-                    const currentAnalogVal = analog.range.valid
-                      ? sampleAnalogValueAtTime(list, currentTime, useSigned, mode)
-                      : null;
-                    const cursorX = timeToX(currentTime);
-                    const cursorDotY =
-                      currentAnalogVal !== null ? analog.valueToY(currentAnalogVal) : null;
+                    if (mode !== 'bus' && analog) {
+                      const strokeColor = mode === 'analog-linear' ? '#34d399' : '#38bdf8';
+                      const fillColor =
+                        mode === 'analog-linear'
+                          ? 'rgba(52, 211, 153, 0.14)'
+                          : 'rgba(56, 189, 248, 0.13)';
+                      const currentAnalogVal = analog.range.valid
+                        ? sampleAnalogValueAtTime(list, currentTime, useSigned, mode)
+                        : null;
+                      const cursorX = timeToX(currentTime);
+                      const cursorDotY =
+                        currentAnalogVal !== null ? analog.valueToY(currentAnalogVal) : null;
+
+                      return (
+                        <g key={sig.path}>
+                          <rect
+                            x={0}
+                            y={topY}
+                            width={plotWidth}
+                            height={rowHeight}
+                            fill="rgba(15, 23, 42, 0.35)"
+                          />
+                          <line
+                            x1={0}
+                            y1={topY + rowHeight}
+                            x2={plotWidth}
+                            y2={topY + rowHeight}
+                            stroke="#162033"
+                            strokeWidth={1}
+                          />
+                          {/* Top / bottom subtle bounds guides */}
+                          <line
+                            x1={0}
+                            y1={analog.yHi}
+                            x2={plotWidth}
+                            y2={analog.yHi}
+                            stroke="#1e293b"
+                            strokeWidth={0.75}
+                            strokeDasharray="2 4"
+                          />
+                          <line
+                            x1={0}
+                            y1={analog.yLo}
+                            x2={plotWidth}
+                            y2={analog.yLo}
+                            stroke="#1e293b"
+                            strokeWidth={0.75}
+                            strokeDasharray="2 4"
+                          />
+                          {/* Zero baseline when bipolar */}
+                          {analog.zeroY !== null && (
+                            <line
+                              x1={0}
+                              y1={analog.zeroY}
+                              x2={plotWidth}
+                              y2={analog.zeroY}
+                              stroke="#475569"
+                              strokeWidth={1}
+                              strokeDasharray="4 3"
+                            />
+                          )}
+                          {/* Invalid X/Z spans */}
+                          {analog.invalidSpans.map((sp, idx) => {
+                            const isX = sp.kind === 'X';
+                            return (
+                              <g key={`inv-${idx}`}>
+                                <rect
+                                  x={sp.x0}
+                                  y={analog.yHi}
+                                  width={Math.max(1, sp.x1 - sp.x0)}
+                                  height={analog.yLo - analog.yHi}
+                                  fill={
+                                    isX ? 'rgba(248, 113, 113, 0.16)' : 'rgba(192, 132, 252, 0.16)'
+                                  }
+                                  stroke={isX ? '#f87171' : '#c084fc'}
+                                  strokeWidth={1}
+                                  strokeDasharray="3 2"
+                                />
+                                {sp.x1 - sp.x0 >= 18 && (
+                                  <text
+                                    x={(sp.x0 + sp.x1) / 2}
+                                    y={yMid + 3.5}
+                                    textAnchor="middle"
+                                    fill={isX ? '#fca5a5' : '#d8b4fe'}
+                                    fontSize={10}
+                                    fontFamily="ui-monospace, Menlo, monospace"
+                                  >
+                                    {sp.kind}
+                                  </text>
+                                )}
+                              </g>
+                            );
+                          })}
+                          {/* Valid analog waveform runs */}
+                          {analog.runs.map((run, idx) => (
+                            <g key={`run-${idx}`}>
+                              <path d={run.areaPath} fill={fillColor} stroke="none" />
+                              <path
+                                d={run.strokePath}
+                                fill="none"
+                                stroke={strokeColor}
+                                strokeWidth={1.8}
+                                strokeLinejoin="round"
+                                strokeLinecap="round"
+                              />
+                            </g>
+                          ))}
+                          {/* Live cursor dot */}
+                          {cursorDotY !== null && (
+                            <circle
+                              cx={cursorX}
+                              cy={cursorDotY}
+                              r={3.5}
+                              fill="#f59e0b"
+                              stroke="#0b1220"
+                              strokeWidth={1.5}
+                            />
+                          )}
+                        </g>
+                      );
+                    }
+
+                    const digitalItems = decimateDigitalSegments({
+                      changes: list,
+                      endTime,
+                      timeToX,
+                      viewMinX,
+                      viewMaxX,
+                    });
 
                     return (
                       <g key={sig.path}>
-                        <rect
-                          x={0}
-                          y={topY}
-                          width={plotWidth}
-                          height={rowHeight}
-                          fill="rgba(15, 23, 42, 0.35)"
-                        />
                         <line
                           x1={0}
                           y1={topY + rowHeight}
@@ -906,252 +1271,143 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
                           stroke="#162033"
                           strokeWidth={1}
                         />
-                        {/* Top / bottom subtle bounds guides */}
-                        <line
-                          x1={0}
-                          y1={analog.yHi}
-                          x2={plotWidth}
-                          y2={analog.yHi}
-                          stroke="#1e293b"
-                          strokeWidth={0.75}
-                          strokeDasharray="2 4"
-                        />
-                        <line
-                          x1={0}
-                          y1={analog.yLo}
-                          x2={plotWidth}
-                          y2={analog.yLo}
-                          stroke="#1e293b"
-                          strokeWidth={0.75}
-                          strokeDasharray="2 4"
-                        />
-                        {/* Zero baseline when bipolar */}
-                        {analog.zeroY !== null && (
-                          <line
-                            x1={0}
-                            y1={analog.zeroY}
-                            x2={plotWidth}
-                            y2={analog.zeroY}
-                            stroke="#475569"
-                            strokeWidth={1}
-                            strokeDasharray="4 3"
-                          />
-                        )}
-                        {/* Invalid X/Z spans */}
-                        {analog.invalidSpans.map((sp, idx) => {
-                          const isX = sp.kind === 'X';
-                          return (
-                            <g key={`inv-${idx}`}>
+                        {digitalItems.map((item, i) => {
+                          if (item.kind === 'dense') {
+                            const denseColor = item.hasX
+                              ? '#f87171'
+                              : item.hasZ
+                                ? '#c084fc'
+                                : '#38bdf8';
+                            return (
                               <rect
-                                x={sp.x0}
-                                y={analog.yHi}
-                                width={Math.max(1, sp.x1 - sp.x0)}
-                                height={analog.yLo - analog.yHi}
+                                key={`d-${i}`}
+                                x={item.x0}
+                                y={yHi}
+                                width={Math.max(1.5, item.x1 - item.x0)}
+                                height={yLo - yHi}
                                 fill={
-                                  isX ? 'rgba(248, 113, 113, 0.16)' : 'rgba(192, 132, 252, 0.16)'
+                                  item.hasX
+                                    ? 'rgba(248, 113, 113, 0.25)'
+                                    : item.hasZ
+                                      ? 'rgba(192, 132, 252, 0.24)'
+                                      : 'rgba(56, 189, 248, 0.24)'
                                 }
-                                stroke={isX ? '#f87171' : '#c084fc'}
-                                strokeWidth={1}
-                                strokeDasharray="3 2"
+                                stroke={denseColor}
+                                strokeWidth={0.9}
                               />
-                              {sp.x1 - sp.x0 >= 18 && (
+                            );
+                          }
+
+                          const { x0, x1, v, prevV } = item;
+                          const color = bitStrokeColor(v);
+
+                          if (sig.width === 1) {
+                            const y = v === '1' ? yHi : v === '0' ? yLo : yMid;
+                            const prevY = prevV
+                              ? prevV === '1'
+                                ? yHi
+                                : prevV === '0'
+                                  ? yLo
+                                  : yMid
+                              : y;
+                            return (
+                              <g key={i}>
+                                {prevV !== null && prevY !== y && (
+                                  <line
+                                    x1={x0}
+                                    y1={prevY}
+                                    x2={x0}
+                                    y2={y}
+                                    stroke={color}
+                                    strokeWidth={1.6}
+                                  />
+                                )}
+                                {v === '1' && (
+                                  <rect
+                                    x={x0}
+                                    y={yHi}
+                                    width={x1 - x0}
+                                    height={yLo - yHi}
+                                    fill="rgba(56, 189, 248, 0.08)"
+                                  />
+                                )}
+                                <line
+                                  x1={x0}
+                                  y1={y}
+                                  x2={x1}
+                                  y2={y}
+                                  stroke={color}
+                                  strokeWidth={1.8}
+                                />
+                              </g>
+                            );
+                          }
+
+                          // Multi-bit bus hexagon segment
+                          const bevel = Math.min(4, (x1 - x0) / 3);
+                          const pts = `${x0},${yMid} ${x0 + bevel},${yHi} ${x1 - bevel},${yHi} ${x1},${yMid} ${x1 - bevel},${yLo} ${x0 + bevel},${yLo}`;
+                          const label = formatSignalWaveformValue({
+                            bits: v,
+                            globalRadix: radix,
+                            overrideRadix,
+                            enumLabels: sig.enumLabels,
+                            sigSigned: sig.signed,
+                          });
+                          const segW = x1 - x0;
+                          const showLabel = segW >= 24;
+                          const maxChars = Math.max(1, Math.floor((segW - 10) / 6.5));
+                          const clipped =
+                            label.length > maxChars
+                              ? `${label.slice(0, Math.max(1, maxChars - 1))}…`
+                              : label;
+
+                          return (
+                            <g key={i}>
+                              <polygon
+                                points={pts}
+                                fill={
+                                  v.includes('X')
+                                    ? 'rgba(248, 113, 113, 0.16)'
+                                    : 'rgba(56, 189, 248, 0.11)'
+                                }
+                                stroke={color}
+                                strokeWidth={1.3}
+                              />
+                              {showLabel && (
                                 <text
-                                  x={(sp.x0 + sp.x1) / 2}
+                                  x={(x0 + x1) / 2}
                                   y={yMid + 3.5}
                                   textAnchor="middle"
-                                  fill={isX ? '#fca5a5' : '#d8b4fe'}
+                                  fill="#e2e8f0"
                                   fontSize={10}
                                   fontFamily="ui-monospace, Menlo, monospace"
                                 >
-                                  {sp.kind}
+                                  {clipped}
                                 </text>
                               )}
                             </g>
                           );
                         })}
-                        {/* Valid analog waveform runs */}
-                        {analog.runs.map((run, idx) => (
-                          <g key={`run-${idx}`}>
-                            <path d={run.areaPath} fill={fillColor} stroke="none" />
-                            <path
-                              d={run.strokePath}
-                              fill="none"
-                              stroke={strokeColor}
-                              strokeWidth={1.8}
-                              strokeLinejoin="round"
-                              strokeLinecap="round"
-                            />
-                          </g>
-                        ))}
-                        {/* Live cursor dot */}
-                        {cursorDotY !== null && (
-                          <circle
-                            cx={cursorX}
-                            cy={cursorDotY}
-                            r={3.5}
-                            fill="#f59e0b"
-                            stroke="#0b1220"
-                            strokeWidth={1.5}
-                          />
-                        )}
                       </g>
                     );
-                  }
+                  },
+                )}
 
-                  const digitalItems = decimateDigitalSegments({
-                    changes: list,
-                    endTime,
-                    timeToX,
-                    viewMinX,
-                    viewMaxX,
-                  });
-
-                  return (
-                    <g key={sig.path}>
-                      <line
-                        x1={0}
-                        y1={topY + rowHeight}
-                        x2={plotWidth}
-                        y2={topY + rowHeight}
-                        stroke="#162033"
-                        strokeWidth={1}
-                      />
-                      {digitalItems.map((item, i) => {
-                        if (item.kind === 'dense') {
-                          const denseColor = item.hasX
-                            ? '#f87171'
-                            : item.hasZ
-                              ? '#c084fc'
-                              : '#38bdf8';
-                          return (
-                            <rect
-                              key={`d-${i}`}
-                              x={item.x0}
-                              y={yHi}
-                              width={Math.max(1.5, item.x1 - item.x0)}
-                              height={yLo - yHi}
-                              fill={
-                                item.hasX
-                                  ? 'rgba(248, 113, 113, 0.25)'
-                                  : item.hasZ
-                                    ? 'rgba(192, 132, 252, 0.24)'
-                                    : 'rgba(56, 189, 248, 0.24)'
-                              }
-                              stroke={denseColor}
-                              strokeWidth={0.9}
-                            />
-                          );
-                        }
-
-                        const { x0, x1, v, prevV } = item;
-                        const color = bitStrokeColor(v);
-
-                        if (sig.width === 1) {
-                          const y = v === '1' ? yHi : v === '0' ? yLo : yMid;
-                          const prevY = prevV
-                            ? prevV === '1'
-                              ? yHi
-                              : prevV === '0'
-                                ? yLo
-                                : yMid
-                            : y;
-                          return (
-                            <g key={i}>
-                              {prevV !== null && prevY !== y && (
-                                <line
-                                  x1={x0}
-                                  y1={prevY}
-                                  x2={x0}
-                                  y2={y}
-                                  stroke={color}
-                                  strokeWidth={1.6}
-                                />
-                              )}
-                              {v === '1' && (
-                                <rect
-                                  x={x0}
-                                  y={yHi}
-                                  width={x1 - x0}
-                                  height={yLo - yHi}
-                                  fill="rgba(56, 189, 248, 0.08)"
-                                />
-                              )}
-                              <line
-                                x1={x0}
-                                y1={y}
-                                x2={x1}
-                                y2={y}
-                                stroke={color}
-                                strokeWidth={1.8}
-                              />
-                            </g>
-                          );
-                        }
-
-                        // Multi-bit bus hexagon segment
-                        const bevel = Math.min(4, (x1 - x0) / 3);
-                        const pts = `${x0},${yMid} ${x0 + bevel},${yHi} ${x1 - bevel},${yHi} ${x1},${yMid} ${x1 - bevel},${yLo} ${x0 + bevel},${yLo}`;
-                        const label = formatSignalWaveformValue({
-                          bits: v,
-                          globalRadix: radix,
-                          overrideRadix,
-                          enumLabels: sig.enumLabels,
-                          sigSigned: sig.signed,
-                        });
-                        const segW = x1 - x0;
-                        const showLabel = segW >= 24;
-                        const maxChars = Math.max(1, Math.floor((segW - 10) / 6.5));
-                        const clipped =
-                          label.length > maxChars
-                            ? `${label.slice(0, Math.max(1, maxChars - 1))}…`
-                            : label;
-
-                        return (
-                          <g key={i}>
-                            <polygon
-                              points={pts}
-                              fill={
-                                v.includes('X')
-                                  ? 'rgba(248, 113, 113, 0.16)'
-                                  : 'rgba(56, 189, 248, 0.11)'
-                              }
-                              stroke={color}
-                              strokeWidth={1.3}
-                            />
-                            {showLabel && (
-                              <text
-                                x={(x0 + x1) / 2}
-                                y={yMid + 3.5}
-                                textAnchor="middle"
-                                fill="#e2e8f0"
-                                fontSize={10}
-                                fontFamily="ui-monospace, Menlo, monospace"
-                              >
-                                {clipped}
-                              </text>
-                            )}
-                          </g>
-                        );
-                      })}
-                    </g>
-                  );
-                },
-              )}
-
-              {/* Interactive Time-Travel Cursor Line */}
-              <line
-                x1={timeToX(currentTime)}
-                y1={0}
-                x2={timeToX(currentTime)}
-                y2={totalHeight}
-                stroke="#f59e0b"
-                strokeWidth={1.8}
-              />
-              <polygon
-                points={`${timeToX(currentTime) - 5},0 ${timeToX(currentTime) + 5},0 ${timeToX(currentTime)},8`}
-                fill="#f59e0b"
-              />
-            </svg>
+                {/* Interactive Time-Travel Cursor Line */}
+                <line
+                  x1={timeToX(currentTime)}
+                  y1={0}
+                  x2={timeToX(currentTime)}
+                  y2={totalHeight}
+                  stroke="#f59e0b"
+                  strokeWidth={1.8}
+                />
+                <polygon
+                  points={`${timeToX(currentTime) - 5},0 ${timeToX(currentTime) + 5},0 ${timeToX(currentTime)},8`}
+                  fill="#f59e0b"
+                />
+              </svg>
+            </div>
           </div>
         </div>
       )}
