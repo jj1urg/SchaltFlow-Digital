@@ -10,6 +10,10 @@ export interface NewProjectGuardParams {
   isPristineBlank: boolean;
 }
 
+export interface OpenCloudGuardParams extends NewProjectGuardParams {
+  targetProjectId: string;
+}
+
 export interface ModuleRemovalResult {
   project: DigitalProject;
   removed: boolean;
@@ -128,6 +132,74 @@ function isEffectivelyEmptySource(source: string): boolean {
 }
 
 /**
+ * Resolve the ordered list of currently open file tab IDs, filtering out deleted files.
+ * When `openFileIds` is undefined (legacy projects), all files are treated as open tabs.
+ */
+export function resolveOpenFileIds(project: DigitalProject): string[] {
+  const validIds = new Set(project.files.map((f) => f.id));
+  if (project.openFileIds === undefined) {
+    return project.files.map((f) => f.id);
+  }
+  return project.openFileIds.filter((id) => validIds.has(id));
+}
+
+/**
+ * Close an upper file tab WITHOUT deleting the underlying file from `project.files`
+ * (matching SchaltFlow-Logic: the file remains accessible from the Module Hierarchy tree).
+ */
+export function closeFileTab(project: DigitalProject, fileId: string): DigitalProject {
+  const openIds = resolveOpenFileIds(project);
+  const idx = openIds.indexOf(fileId);
+  if (idx === -1) return project;
+  const nextOpen = openIds.filter((id) => id !== fileId);
+  const nextActive =
+    project.activeFileId === fileId
+      ? (nextOpen[Math.min(idx, nextOpen.length - 1)] ?? nextOpen[0] ?? '')
+      : project.activeFileId;
+  return {
+    ...project,
+    openFileIds: nextOpen,
+    activeFileId: nextActive,
+  };
+}
+
+/**
+ * Open (or focus) a file in the upper tab bar.
+ */
+export function openFileTab(project: DigitalProject, fileId: string): DigitalProject {
+  if (!project.files.some((f) => f.id === fileId)) return project;
+  const openIds = resolveOpenFileIds(project);
+  const nextOpen = openIds.includes(fileId) ? openIds : [...openIds, fileId];
+  return {
+    ...project,
+    openFileIds: nextOpen,
+    activeFileId: fileId,
+  };
+}
+
+/**
+ * Reorder open file tabs via drag-and-drop (moving `fromId` to the position of `toId`).
+ */
+export function reorderFileTabs(
+  project: DigitalProject,
+  fromId: string,
+  toId: string,
+): DigitalProject {
+  if (fromId === toId) return project;
+  const openIds = resolveOpenFileIds(project);
+  const fromIdx = openIds.indexOf(fromId);
+  const toIdx = openIds.indexOf(toId);
+  if (fromIdx === -1 || toIdx === -1) return project;
+  const nextOpen = [...openIds];
+  const [moved] = nextOpen.splice(fromIdx, 1);
+  nextOpen.splice(toIdx, 0, moved);
+  return {
+    ...project,
+    openFileIds: nextOpen,
+  };
+}
+
+/**
  * Remove a file from the project (including the last remaining file so the user
  * can reach the empty "Create New HDL" state cleanly, matching Logic & Analog).
  */
@@ -136,10 +208,14 @@ export function removeFileFromProject(project: DigitalProject, fileId: string): 
   if (idx === -1) return project;
 
   const rest = project.files.filter((f) => f.id !== fileId);
+  const prevOpen = resolveOpenFileIds(project);
+  const openIdx = prevOpen.indexOf(fileId);
+  const nextOpen = prevOpen.filter((id) => id !== fileId);
   if (rest.length === 0) {
     return {
       ...project,
       files: [],
+      openFileIds: [],
       activeFileId: '',
       topModule: '',
     };
@@ -147,7 +223,7 @@ export function removeFileFromProject(project: DigitalProject, fileId: string): 
 
   const nextActiveId =
     project.activeFileId === fileId
-      ? (rest[Math.min(idx, rest.length - 1)]?.id ?? rest[0].id)
+      ? (nextOpen[Math.min(Math.max(0, openIdx), nextOpen.length - 1)] ?? nextOpen[0] ?? '')
       : project.activeFileId;
 
   let nextTop = project.topModule;
@@ -165,6 +241,7 @@ export function removeFileFromProject(project: DigitalProject, fileId: string): 
   return {
     ...project,
     files: rest,
+    openFileIds: project.openFileIds === undefined ? undefined : nextOpen,
     activeFileId: nextActiveId,
     topModule: nextTop,
   };
@@ -271,6 +348,16 @@ export function removePackageOrHeaderFromProject(
  * (Save to Cloud / Save Local / Discard / Cancel) to prevent accidental loss of work.
  */
 export function shouldConfirmBeforeNewProject(params: NewProjectGuardParams): boolean {
+  if (params.isPristineBlank) return false;
+  if (params.linkedProjectId !== null && params.syncStatus === 'synced') return false;
+  return true;
+}
+
+/**
+ * Opening a recent cloud project replaces the current workspace. Confirm whenever
+ * the current project is not synced to cloud (unless it is a pristine blank project).
+ */
+export function shouldConfirmBeforeOpenCloudProject(params: OpenCloudGuardParams): boolean {
   if (params.isPristineBlank) return false;
   if (params.linkedProjectId !== null && params.syncStatus === 'synced') return false;
   return true;

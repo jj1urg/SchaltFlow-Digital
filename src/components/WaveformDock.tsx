@@ -35,7 +35,9 @@ import {
 import {
   computeWaveformLongPressPan,
   computeWaveformTwoFingerTransform,
+  computeWaveformWheelZoom,
   hasMovedPastThreshold,
+  MAX_WAVEFORM_ZOOM,
 } from '../core/waveformTouch';
 
 interface WaveformDockProps {
@@ -608,12 +610,34 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
     el.addEventListener('touchmove', onTouchMove, { passive: false });
     el.addEventListener('touchend', onTouchEndOrCancel);
     el.addEventListener('touchcancel', onTouchEndOrCancel);
+
+    // Trackpad horizontal pinch-in / pinch-out zoom (`ctrlKey` or `metaKey` wheel event)
+    const onWheelPinchZoom = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const res = computeWaveformWheelZoom({
+        currentZoom: timeZoomRef.current,
+        deltaY: e.deltaY,
+        anchorClientX: e.clientX,
+        containerLeft: rect.left,
+        containerWidth: svgSizeRef.current.width,
+        scrollLeft: el.scrollLeft,
+      });
+      pendingScrollLeftRef.current = res.nextScrollLeft;
+      setTimeZoom(res.nextZoom);
+      el.scrollLeft = res.nextScrollLeft;
+      setScrollLeft(res.nextScrollLeft);
+    };
+    el.addEventListener('wheel', onWheelPinchZoom, { passive: false });
+
     return () => {
       clearPendingTimer();
       el.removeEventListener('touchstart', onTouchStart);
       el.removeEventListener('touchmove', onTouchMove);
       el.removeEventListener('touchend', onTouchEndOrCancel);
       el.removeEventListener('touchcancel', onTouchEndOrCancel);
+      el.removeEventListener('wheel', onWheelPinchZoom);
     };
   }, [tab, hasTrace]);
 
@@ -700,17 +724,22 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
     window.addEventListener('pointerup', onUp);
   };
 
-  // Axis ticks (culled to visible horizontal viewport so high zoom stays lightweight)
+  // Axis ticks (culled to visible horizontal viewport so ultra-high zoom stays lightweight)
   const ticks = useMemo(() => {
-    const targetCount = Math.max(4, Math.min(180, Math.floor(plotWidth / 90)));
+    const targetCount = Math.max(4, Math.min(240, Math.floor(plotWidth / 90)));
     const rawStep = endTime / targetCount;
-    const mag = 10 ** Math.floor(Math.log10(Math.max(1, rawStep)));
+    const mag = 10 ** Math.floor(Math.log10(Math.max(1e-6, rawStep)));
     const nice = [1, 2, 5, 10].find((m) => m * mag >= rawStep) ?? 10;
-    const step = Math.max(1, nice * mag);
+    const step = Math.max(1e-6, nice * mag);
+    const tMin = Math.max(0, ((viewMinX - 90 - 10) / Math.max(1, plotWidth - 20)) * endTime);
+    const tMax = Math.min(endTime, ((viewMaxX + 90 - 10) / Math.max(1, plotWidth - 20)) * endTime);
+    const firstK = Math.max(0, Math.floor(tMin / step));
+    const lastK = Math.min(Math.ceil(endTime / step), Math.ceil(tMax / step));
     const out: number[] = [];
-    for (let t = 0; t <= endTime; t += step) {
-      const x = (t / endTime) * (plotWidth - 20) + 10;
-      if (x >= viewMinX - 80 && x <= viewMaxX + 80) out.push(t);
+    for (let k = firstK; k <= lastK && out.length < 300; k++) {
+      const t = Number((k * step).toFixed(6));
+      if (t > endTime) break;
+      out.push(t);
     }
     if (out[out.length - 1] !== endTime) {
       const endX = plotWidth - 10;
@@ -718,6 +747,26 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
     }
     return out;
   }, [endTime, plotWidth, viewMinX, viewMaxX]);
+
+  const applyButtonZoom = (multiplier: number) => {
+    const el = waveAreaRef.current;
+    const prevZoom = timeZoomRef.current;
+    const nextZoom = Math.max(
+      1,
+      Math.min(MAX_WAVEFORM_ZOOM, Number((prevZoom * multiplier).toFixed(3))),
+    );
+    if (el) {
+      const viewW = Math.max(1, svgSizeRef.current.width);
+      const centerX = el.scrollLeft + viewW / 2;
+      const ratio = nextZoom / prevZoom;
+      const maxScroll = Math.max(0, Math.round(viewW * nextZoom) - viewW);
+      const nextScroll = Math.max(0, Math.min(maxScroll, Math.round(centerX * ratio - viewW / 2)));
+      pendingScrollLeftRef.current = nextScroll;
+      el.scrollLeft = nextScroll;
+      setScrollLeft(nextScroll);
+    }
+    setTimeZoom(nextZoom);
+  };
 
   return (
     <section className="waveform-dock" style={{ height }} aria-label="波形タイムトラベルビューア">
@@ -848,9 +897,9 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
           <button
             type="button"
             className="icon-btn compact"
-            onClick={() => setTimeZoom((z) => Math.max(1, Number((z / 1.5).toFixed(2))))}
+            onClick={() => applyButtonZoom(1 / 2)}
             disabled={timeZoom <= 1}
-            data-tooltip="時間軸を縮小"
+            data-tooltip="時間軸を縮小 (トラックパッドはピンチ対応)"
             data-tooltip-align="right"
             aria-label="時間軸を縮小"
           >
@@ -859,9 +908,9 @@ export const WaveformDock: React.FC<WaveformDockProps> = ({
           <button
             type="button"
             className="icon-btn compact"
-            onClick={() => setTimeZoom((z) => Math.min(64, Number((z * 1.5).toFixed(2))))}
-            disabled={timeZoom >= 64}
-            data-tooltip="時間軸を拡大 (最大 64×)"
+            onClick={() => applyButtonZoom(2)}
+            disabled={timeZoom >= MAX_WAVEFORM_ZOOM}
+            data-tooltip={`時間軸を拡大 (現在 ${Math.round(timeZoom * 10) / 10}× / 最大 ${MAX_WAVEFORM_ZOOM}×)`}
             data-tooltip-align="right"
             aria-label="時間軸を拡大"
           >

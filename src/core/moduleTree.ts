@@ -18,11 +18,21 @@ export interface DigitalPackageEntry {
   kind: 'package' | 'header';
 }
 
+export interface DigitalDataFileEntry {
+  fileId: string;
+  fileName: string;
+  kind: 'mem' | 'hex' | 'data';
+  lineCount: number;
+}
+
 export interface DigitalModuleTreeResult {
   root: DigitalModuleTreeNode | null;
   orphans: DigitalModuleTreeNode[];
   packages: DigitalPackageEntry[];
+  dataFiles: DigitalDataFileEntry[];
 }
+
+const DATA_FILE_RE = /\.(mem|hex|bin|txt)$/i;
 
 /**
  * Scan each source file to map module/package declarations back to their owning fileId/fileName.
@@ -30,12 +40,32 @@ export interface DigitalModuleTreeResult {
 function indexDeclarationsByFile(files: HdlSourceFile[]): {
   moduleToFile: Map<string, HdlSourceFile>;
   packages: DigitalPackageEntry[];
+  dataFiles: DigitalDataFileEntry[];
 } {
   const moduleToFile = new Map<string, HdlSourceFile>();
   const packages: DigitalPackageEntry[] = [];
+  const dataFiles: DigitalDataFileEntry[] = [];
   const seenPkg = new Set<string>();
 
   for (const file of files) {
+    const dataMatch = file.name.match(DATA_FILE_RE);
+    if (dataMatch) {
+      const ext = dataMatch[1].toLowerCase();
+      const kind: DigitalDataFileEntry['kind'] =
+        ext === 'mem' ? 'mem' : ext === 'hex' ? 'hex' : 'data';
+      let lineCount = 1;
+      for (let i = 0; i < file.content.length; i++) {
+        if (file.content.charCodeAt(i) === 10) lineCount++;
+      }
+      dataFiles.push({
+        fileId: file.id,
+        fileName: file.name,
+        kind,
+        lineCount,
+      });
+      continue;
+    }
+
     const stripped = file.content.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
 
     const modRe = /\b(?:module|interface)\s+([A-Za-z_]\w*)/g;
@@ -74,7 +104,7 @@ function indexDeclarationsByFile(files: HdlSourceFile[]): {
     }
   }
 
-  return { moduleToFile, packages };
+  return { moduleToFile, packages, dataFiles };
 }
 
 /**
@@ -85,10 +115,10 @@ export function buildDigitalModuleTree(
   requestedTop?: string,
 ): DigitalModuleTreeResult {
   const parsed = parseHdlProject(files);
-  const { moduleToFile, packages } = indexDeclarationsByFile(files);
+  const { moduleToFile, packages, dataFiles } = indexDeclarationsByFile(files);
 
   if (parsed.moduleOrder.length === 0) {
-    return { root: null, orphans: [], packages };
+    return { root: null, orphans: [], packages, dataFiles };
   }
 
   // Pick top module (matching elaborator default when requestedTop is empty)
@@ -155,5 +185,5 @@ export function buildDigitalModuleTree(
     if (node) orphans.push(node);
   }
 
-  return { root, orphans, packages };
+  return { root, orphans, packages, dataFiles };
 }

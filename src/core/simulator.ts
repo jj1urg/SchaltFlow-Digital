@@ -35,6 +35,7 @@ import type {
   SensitivityItem,
   SignalChange,
   SimOptions,
+  SimOutputFile,
   SimResult,
   SimTrace,
   StmtAst,
@@ -160,7 +161,39 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
   const memState = new Map<string, LogicVec[]>();
   const localVarStacks = new Map<string, Map<string, LogicVec>[]>();
   const rawFilesByName = new Map<string, string>(files.map((f) => [f.name, f.content]));
+  // Virtual output file descriptors (`$fopen` / `$fdisplay` / `$fwrite` / `$fclose` / `$dumpfile`)
+  let nextVirtualFd = 1;
+  const openVirtualFiles = new Map<number, { name: string; chunks: string[]; closed: boolean }>();
+  const virtualOutputOrder: string[] = [];
+  const virtualFileBuffers = new Map<string, string[]>();
+  let dumpfileName: string | null = null;
   let rngState = 0x12345678;
+
+  const openVirtualFile = (name: string, mode = 'w'): number => {
+    const cleanName = name.trim() || `output_${nextVirtualFd}.txt`;
+    const fd = nextVirtualFd++;
+    let chunks = virtualFileBuffers.get(cleanName);
+    if (!chunks || !mode.includes('a')) {
+      chunks = [];
+      virtualFileBuffers.set(cleanName, chunks);
+    }
+    if (!virtualOutputOrder.includes(cleanName)) {
+      virtualOutputOrder.push(cleanName);
+    }
+    openVirtualFiles.set(fd, { name: cleanName, chunks, closed: false });
+    return fd;
+  };
+
+  const writeVirtualFile = (fd: number, text: string, appendNewline: boolean) => {
+    const entry = openVirtualFiles.get(fd);
+    if (!entry || entry.closed) return;
+    entry.chunks.push(appendNewline ? `${text}\n` : text);
+  };
+
+  const closeVirtualFile = (fd: number) => {
+    const entry = openVirtualFiles.get(fd);
+    if (entry) entry.closed = true;
+  };
 
   const nextUrandom = (seed?: number): number => {
     if (seed !== undefined) rngState = seed >>> 0 || 1;
@@ -343,9 +376,27 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
         return vecFromInt(Math.trunc(expr.value), 32, true);
       case 'str':
         return vecZero(1);
-      case 'time':
-        return vecFromInt(currentTime, 64, false);
+      case 'time': {
+        const unitNs = elab.instanceTimeUnits[instPath] ?? 1;
+        return vecFromInt(Math.round(currentTime / unitNs), 64, false);
+      }
+      case 'size_cast': {
+        const targetW = Math.max(
+          1,
+          Math.min(256, vecToInt(evalExpr(expr.size, instPath, procId)) ?? 32),
+        );
+        const inner = evalExpr(expr.expr, instPath, procId);
+        return resizeVec(inner, targetW, inner.signed);
+      }
       case 'sys_call': {
+        if (expr.name === '$fopen' && expr.args.length > 0) {
+          const fnameArg = expr.args[0];
+          const modeArg = expr.args[1];
+          const fname = fnameArg.kind === 'str' ? fnameArg.value : `output_${nextVirtualFd}.txt`;
+          const mode = modeArg && modeArg.kind === 'str' ? modeArg.value : 'w';
+          const fd = openVirtualFile(fname, mode);
+          return vecFromInt(fd, 32, true);
+        }
         if (expr.name === '$signed' && expr.args.length > 0) {
           const v = evalExpr(expr.args[0], instPath, procId);
           return { ...v, signed: true };
@@ -1037,12 +1088,13 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
       if (spec === 'h' || spec === 'x') return formatVec(v, 'hex');
       if (spec === 'b') return formatVec(v, 'bin');
       if (spec === 't') return String(vecToInt(v) ?? currentTime);
-      return formatVec(v, 'dec');
+      if (spec === 'u') return formatVec(v, 'dec');
+      return formatVec(v, v.signed ? 'signed' : 'dec');
     };
 
     if (first.kind === 'str') {
       let argIdx = 1;
-      return first.value.replace(/%0?([dhxbtscDHXBTS])/g, (_m, sp: string) => {
+      return first.value.replace(/%0?([dhxbtscuDHXBTSU])/g, (_m, sp: string) => {
         const arg = args[argIdx++];
         if (!arg) return '';
         return argLabel(arg, sp.toLowerCase());
@@ -1255,6 +1307,28 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
           execReadmem('hex', stmt.args, instPath, procId);
         } else if (stmt.name === '$readmemb') {
           execReadmem('bin', stmt.args, instPath, procId);
+        } else if (
+          stmt.name === '$fdisplay' ||
+          stmt.name === '$fwrite' ||
+          stmt.name === '$fstrobe'
+        ) {
+          if (stmt.args.length >= 2) {
+            const fd = vecToInt(evalExpr(stmt.args[0], instPath, procId)) ?? 0;
+            const text = formatDisplay(stmt.args.slice(1), instPath, procId);
+            writeVirtualFile(fd, text, stmt.name !== '$fwrite');
+          }
+        } else if (stmt.name === '$fclose') {
+          if (stmt.args.length >= 1) {
+            const fd = vecToInt(evalExpr(stmt.args[0], instPath, procId)) ?? 0;
+            closeVirtualFile(fd);
+          }
+        } else if (stmt.name === '$dumpfile') {
+          const fArg = stmt.args[0];
+          if (fArg && fArg.kind === 'str' && fArg.value.trim()) {
+            dumpfileName = fArg.value.trim();
+          }
+        } else if (stmt.name === '$dumpvars') {
+          if (!dumpfileName) dumpfileName = 'dump.vcd';
         } else if (stmt.name === '$display' || stmt.name === '$write' || stmt.name === '$info') {
           consoleLogs.push({
             t: currentTime,
@@ -1333,8 +1407,9 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
         return NONE_CTRL;
       }
       case 'delay': {
-        const dt = Math.max(0, vecToInt(evalExpr(stmt.delay, instPath, procId)) ?? 0);
-        yield { kind: 'delay', dt };
+        const rawDt = Math.max(0, evalRealExpr(stmt.delay, instPath, procId));
+        const unitNs = elab.instanceTimeUnits[instPath] ?? 1;
+        yield { kind: 'delay', dt: rawDt * unitNs };
         if (stmt.stmt) return yield* execStmtGen(stmt.stmt, instPath, procId);
         return NONE_CTRL;
       }
@@ -1361,8 +1436,9 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
       case 'assign': {
         if (stmt.delay) {
           const rhsSnap = evalExpr(stmt.rhs, instPath, procId);
-          const dt = Math.max(0, vecToInt(evalExpr(stmt.delay, instPath, procId)) ?? 0);
-          yield { kind: 'delay', dt };
+          const rawDt = Math.max(0, evalRealExpr(stmt.delay, instPath, procId));
+          const unitNs = elab.instanceTimeUnits[instPath] ?? 1;
+          yield { kind: 'delay', dt: rawDt * unitNs };
           commitWrite(stmt.lhs, rhsSnap, instPath, stmt.blocking, procId);
         } else {
           const rhsVal = evalExpr(stmt.rhs, instPath, procId);
@@ -1512,6 +1588,28 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
           execReadmem('hex', stmt.args, instPath, procId);
         } else if (stmt.name === '$readmemb') {
           execReadmem('bin', stmt.args, instPath, procId);
+        } else if (
+          stmt.name === '$fdisplay' ||
+          stmt.name === '$fwrite' ||
+          stmt.name === '$fstrobe'
+        ) {
+          if (stmt.args.length >= 2) {
+            const fd = vecToInt(evalExpr(stmt.args[0], instPath, procId)) ?? 0;
+            const text = formatDisplay(stmt.args.slice(1), instPath, procId);
+            writeVirtualFile(fd, text, stmt.name !== '$fwrite');
+          }
+        } else if (stmt.name === '$fclose') {
+          if (stmt.args.length >= 1) {
+            const fd = vecToInt(evalExpr(stmt.args[0], instPath, procId)) ?? 0;
+            closeVirtualFile(fd);
+          }
+        } else if (stmt.name === '$dumpfile') {
+          const fArg = stmt.args[0];
+          if (fArg && fArg.kind === 'str' && fArg.value.trim()) {
+            dumpfileName = fArg.value.trim();
+          }
+        } else if (stmt.name === '$dumpvars') {
+          if (!dumpfileName) dumpfileName = 'dump.vcd';
         } else if (stmt.name === '$display' || stmt.name === '$write' || stmt.name === '$info') {
           consoleLogs.push({
             t: currentTime,
@@ -1892,7 +1990,7 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
   const trace: SimTrace = {
     topModule: elab.topModule,
     endTime: currentTime,
-    timescale: '1ns',
+    timescale: elab.timescale,
     timestamps,
     signals: traceSignals,
     changes,
@@ -1900,6 +1998,44 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
     fsmTransitions,
     console: consoleLogs,
   };
+
+  // Assemble virtual output files ($fopen/$fdisplay/$fwrite and $dumpfile VCD)
+  const outputFiles: SimOutputFile[] = [];
+  for (const fname of virtualOutputOrder) {
+    const content = (virtualFileBuffers.get(fname) ?? []).join('');
+    let lineCount = 0;
+    if (content.length > 0) {
+      lineCount = 1;
+      for (let i = 0; i < content.length; i++) {
+        if (content.charCodeAt(i) === 10) lineCount++;
+      }
+      if (content.endsWith('\n')) lineCount = Math.max(0, lineCount - 1);
+    }
+    outputFiles.push({
+      name: fname,
+      content,
+      kind: /\.vcd$/i.test(fname) ? 'vcd' : 'text',
+      lineCount,
+      byteSize: content.length,
+    });
+  }
+  if (dumpfileName) {
+    const vcdContent = exportVcd(trace);
+    let lineCount = 1;
+    for (let i = 0; i < vcdContent.length; i++) {
+      if (vcdContent.charCodeAt(i) === 10) lineCount++;
+    }
+    outputFiles.push({
+      name: dumpfileName,
+      content: vcdContent,
+      kind: 'vcd',
+      lineCount,
+      byteSize: vcdContent.length,
+    });
+  }
+  if (outputFiles.length > 0) {
+    trace.outputFiles = outputFiles;
+  }
 
   return {
     ok: true,

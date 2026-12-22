@@ -51,10 +51,23 @@ function evalConstVec(expr: ExprAst, consts: Record<string, LogicVec>): LogicVec
         const val = vecToInt(evalConstVec(expr.args[0], consts)) ?? 1;
         return vecFromInt(val <= 1 ? 0 : Math.ceil(Math.log2(val)), 32, true);
       }
+      if (expr.name === '$signed' && expr.args.length > 0) {
+        const v = evalConstVec(expr.args[0], consts);
+        return { ...v, signed: true };
+      }
+      if (expr.name === '$unsigned' && expr.args.length > 0) {
+        const v = evalConstVec(expr.args[0], consts);
+        return { ...v, signed: false };
+      }
       if (expr.name === '$rtoi' && expr.args.length > 0) {
         return evalConstVec(expr.args[0], consts);
       }
       return vecFromInt(0, 32, true);
+    }
+    case 'size_cast': {
+      const targetW = Math.max(1, Math.min(256, vecToInt(evalConstVec(expr.size, consts)) ?? 32));
+      const inner = evalConstVec(expr.expr, consts);
+      return resizeVec(inner, targetW, inner.signed);
     }
     case 'unary':
       return vecUnaryOp(expr.op, evalConstVec(expr.arg, consts));
@@ -103,6 +116,8 @@ export function exprToLabel(expr: ExprAst): string {
       return `${expr.op}${exprToLabel(expr.arg)}`;
     case 'binary':
       return `${exprToLabel(expr.left)} ${expr.op} ${exprToLabel(expr.right)}`;
+    case 'size_cast':
+      return `${exprToLabel(expr.size)}'(${exprToLabel(expr.expr)})`;
     case 'ternary':
       return `${exprToLabel(expr.cond)} ? ${exprToLabel(expr.thenExpr)} : ${exprToLabel(expr.elseExpr)}`;
     case 'concat':
@@ -183,6 +198,10 @@ function collectExprIds(expr: ExprAst, out: Set<string>) {
           collectExprIds(it.hi, out);
         }
       }
+      break;
+    case 'size_cast':
+      collectExprIds(expr.size, out);
+      collectExprIds(expr.expr, out);
       break;
     case 'ternary':
       collectExprIds(expr.cond, out);
@@ -622,6 +641,12 @@ function substExpr(expr: ExprAst, env: Record<string, number>): ExprAst {
             : { kind: 'range', lo: substExpr(it.lo, env), hi: substExpr(it.hi, env) },
         ),
       };
+    case 'size_cast':
+      return {
+        ...expr,
+        size: substExpr(expr.size, env),
+        expr: substExpr(expr.expr, env),
+      };
     case 'ternary':
       return {
         ...expr,
@@ -845,6 +870,7 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
   const instanceConstArrays: Record<string, Record<string, LogicVec[]>> = {};
   const instanceFunctions: Record<string, Record<string, FunctionAst>> = {};
   const instanceTasks: Record<string, Record<string, TaskAst>> = {};
+  const instanceTimeUnits: Record<string, number> = {};
   const processes: ElaboratedProcess[] = [];
   const portBindings: PortBinding[] = [];
   const inoutAliases: Record<string, string> = {};
@@ -1043,7 +1069,12 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
     const funcs: Record<string, FunctionAst> = {};
     const tasks: Record<string, TaskAst> = {};
 
-    const evalParamEntry = (p: ModuleAst['params'][number], overrideVal?: number): number => {
+    const evalParamEntry = (
+      p: ModuleAst['params'][number],
+      overrideVal?: number,
+      keyPrefix = '',
+    ): number => {
+      const targetKey = keyPrefix ? `${keyPrefix}${p.name}` : p.name;
       if (p.arrayRanges && p.arrayRanges.length > 0 && p.defaultExpr?.kind === 'array_lit') {
         const elemW = p.range
           ? Math.max(
@@ -1068,23 +1099,71 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
             itemExpr ? resizeVec(evalConstVec(itemExpr, consts), elemW, elemSigned) : defVec,
           );
         }
-        constArrays[p.name] = arr;
+        constArrays[targetKey] = arr;
         return 0;
       }
-      const val = overrideVal !== undefined ? overrideVal : evalConstExpr(p.defaultExpr, consts);
-      consts[p.name] = vecFromInt(val, 32, true);
-      return val;
+      const paramW = p.range
+        ? Math.max(
+            1,
+            Math.abs(evalConstExpr(p.range.msb, consts) - evalConstExpr(p.range.lsb, consts)) + 1,
+          )
+        : 32;
+      const paramSigned = p.signed ?? true;
+      if (overrideVal !== undefined) {
+        consts[targetKey] = vecFromInt(overrideVal, paramW, paramSigned);
+        return overrideVal;
+      }
+      const rawVec = p.defaultExpr
+        ? evalConstVec(p.defaultExpr, consts)
+        : vecFromInt(0, paramW, paramSigned);
+      const sized = resizeVec(rawVec, paramW, paramSigned);
+      consts[targetKey] = sized;
+      return vecToInt(sized) ?? 0;
     };
 
-    const registerTypedef = (td: TypedefAst) => {
-      typedefs[td.name] = td;
+    const registerTypedef = (td: TypedefAst, keyPrefix = '') => {
+      typedefs[keyPrefix ? `${keyPrefix}${td.name}` : td.name] = td;
       if (td.kind === 'enum') {
-        resolveEnumMeta(td, consts);
+        if (!keyPrefix) {
+          resolveEnumMeta(td, consts);
+        } else {
+          const tmpConsts: Record<string, LogicVec> = { ...consts };
+          const meta = resolveEnumMeta(td, tmpConsts);
+          for (const [mName, mVal] of Object.entries(meta.enumValues)) {
+            consts[`${keyPrefix}${mName}`] = vecFromInt(mVal, meta.width, td.signed);
+          }
+        }
       }
     };
 
     for (const td of Object.values(parsed.globalTypedefs)) {
       registerTypedef(td);
+    }
+
+    // Expose all package symbols via qualified `pkg::SYM` lookup even when the module omits `import pkg::*;`
+    for (const [pkgName, pkg] of Object.entries(parsed.packages)) {
+      const pkgLocalConsts: Record<string, LogicVec> = {};
+      for (const p of pkg.params) {
+        // Temporarily evaluate inside package scope so intra-package refs like `LUT_DEPTH = 1 << LUT_ADDR_WIDTH` resolve
+        const prevBackup: Record<string, LogicVec | undefined> = {};
+        for (const [k, v] of Object.entries(pkgLocalConsts)) {
+          prevBackup[k] = consts[k];
+          consts[k] = v;
+        }
+        evalParamEntry(p, undefined, `${pkgName}::`);
+        const qualifiedVec = consts[`${pkgName}::${p.name}`];
+        if (qualifiedVec) pkgLocalConsts[p.name] = qualifiedVec;
+        for (const [k, v] of Object.entries(prevBackup)) {
+          if (v === undefined) delete consts[k];
+          else consts[k] = v;
+        }
+      }
+      for (const td of pkg.typedefs) {
+        registerTypedef(td, `${pkgName}::`);
+      }
+      for (const fn of pkg.functions) {
+        funcs[`${pkgName}::${fn.name}`] = fn;
+      }
     }
 
     for (const pkgName of mod.imports) {
@@ -1129,6 +1208,7 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
     instanceConstArrays[instPath] = constArrays;
     instanceFunctions[instPath] = funcs;
     instanceTasks[instPath] = tasks;
+    instanceTimeUnits[instPath] = mod.timeUnitNs ?? parsed.timeUnitNs ?? 1;
 
     const resolveType = (
       typeName: string | undefined,
@@ -1533,6 +1613,9 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
 
   elaborateInstance(topModule, topModule, topModule, null, {}, 0);
 
+  const topModAst = parsed.modules[topModule];
+  const timescale = topModAst?.timescale ?? parsed.timescale ?? '1ns/1ps';
+
   return {
     topModule,
     rootPath: topModule,
@@ -1544,6 +1627,8 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
     instanceConstArrays,
     instanceFunctions,
     instanceTasks,
+    instanceTimeUnits,
+    timescale,
     processes,
     portBindings,
     inoutAliases,

@@ -1,3 +1,5 @@
+export const MAX_WAVEFORM_ZOOM = 4096;
+
 export interface TwoFingerWaveformTransformInput {
   startMidX: number;
   currentMidX: number;
@@ -45,7 +47,7 @@ export function computeWaveformTwoFingerTransform(
     containerLeft,
     containerWidth,
     minZoom = 1,
-    maxZoom = 64,
+    maxZoom = MAX_WAVEFORM_ZOOM,
   } = input;
 
   const safeStartZoom = Math.max(minZoom, startZoom);
@@ -59,6 +61,49 @@ export function computeWaveformTwoFingerTransform(
   const rawScrollLeft = scaledAnchorX - (currentMidX - containerLeft);
   const maxScrollLeft = Math.max(0, Math.round(safeWidth * nextZoom) - safeWidth);
   const nextScrollLeft = clamp(Math.round(rawScrollLeft), 0, maxScrollLeft);
+
+  return { nextZoom, nextScrollLeft };
+}
+
+export interface WaveformWheelZoomInput {
+  currentZoom: number;
+  deltaY: number;
+  anchorClientX: number;
+  containerLeft: number;
+  containerWidth: number;
+  scrollLeft: number;
+  minZoom?: number;
+  maxZoom?: number;
+}
+
+/**
+ * Compute updated horizontal waveform zoom & scrollLeft for a trackpad pinch
+ * (`ctrlKey` / `metaKey` wheel event) anchored around the cursor X coordinate.
+ */
+export function computeWaveformWheelZoom(
+  input: WaveformWheelZoomInput,
+): TwoFingerWaveformTransformResult {
+  const {
+    currentZoom,
+    deltaY,
+    anchorClientX,
+    containerLeft,
+    containerWidth,
+    scrollLeft,
+    minZoom = 1,
+    maxZoom = MAX_WAVEFORM_ZOOM,
+  } = input;
+  const safeStartZoom = Math.max(minZoom, currentZoom);
+  const safeWidth = Math.max(1, containerWidth);
+  const scale = clamp(Math.exp(-deltaY * 0.01), 0.5, 2.2);
+  const nextZoom = clamp(Number((safeStartZoom * scale).toFixed(3)), minZoom, maxZoom);
+  const effectiveScale = nextZoom / safeStartZoom;
+
+  const localX = clamp(anchorClientX - containerLeft, 0, safeWidth);
+  const anchorPlotX = scrollLeft + localX;
+  const scaledAnchorX = anchorPlotX * effectiveScale;
+  const maxScrollLeft = Math.max(0, Math.round(safeWidth * nextZoom) - safeWidth);
+  const nextScrollLeft = clamp(Math.round(scaledAnchorX - localX), 0, maxScrollLeft);
 
   return { nextZoom, nextScrollLeft };
 }

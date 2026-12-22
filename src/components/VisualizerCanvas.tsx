@@ -28,6 +28,7 @@ import {
   WheelPanSample,
 } from '../canvas/viewport';
 import { formatBitsWithEnum, formatGroupedBinary } from '../core/logic4';
+import { classifyWheelGesture } from '../core/wheelInput';
 import type {
   ElaboratedDesign,
   InputMode,
@@ -225,6 +226,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     let inertiaRaf: number | null = null;
     let vpRaf: number | null = null;
     let pendingVp: Viewport | null = null;
+    let lastTrackpadTs = 0;
 
     const scheduleVpUpdate = (updater: (cur: Viewport) => Viewport) => {
       const next = updater(pendingVp ?? vpRef.current);
@@ -294,16 +296,24 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
       const mode = renderStateRef.current.inputMode;
+      const now = performance.now();
 
-      const looksLikeTrackpad =
-        Math.abs(e.deltaX) > 0 ||
-        (e.deltaMode === 0 && Math.abs(e.deltaY) < 40 && !Number.isInteger(e.deltaY / 100));
-      const isZoom =
-        e.ctrlKey || e.metaKey || mode === 'mouse' || (mode === 'auto' && !looksLikeTrackpad);
+      const gesture = classifyWheelGesture({
+        mode,
+        deltaX: e.deltaX,
+        deltaY: e.deltaY,
+        deltaMode: e.deltaMode,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        now,
+        lastTrackpadTs,
+      });
+      lastTrackpadTs = gesture.nextLastTrackpadTs;
 
-      if (isZoom) {
+      if (gesture.action === 'zoom') {
         clearWheelInertia();
-        const factor = e.ctrlKey ? Math.exp(-e.deltaY * 0.01) : e.deltaY < 0 ? 1.12 : 1 / 1.12;
+        const factor = gesture.zoomFactor ?? 1;
         scheduleVpUpdate((cur) => {
           const nextZoom = Math.max(0.22, Math.min(3.5, cur.zoom * factor));
           const ratio = nextZoom / cur.zoom;
@@ -314,9 +324,8 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           };
         });
       } else {
-        const dx = -e.deltaX;
-        const dy = -e.deltaY;
-        const now = performance.now();
+        const dx = gesture.panDx ?? -e.deltaX;
+        const dy = gesture.panDy ?? -e.deltaY;
         wheelSamples.push({ dx, dy, t: now });
         if (wheelSamples.length > 10) wheelSamples.shift();
         scheduleVpUpdate((cur) => ({ ...cur, x: cur.x + dx, y: cur.y + dy }));

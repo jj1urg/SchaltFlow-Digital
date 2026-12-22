@@ -11,13 +11,18 @@ import { buildFeedbackIssueUrl } from './core/feedback';
 import type { DigitalPackageEntry } from './core/moduleTree';
 import { parseHdlProject } from './core/parser';
 import {
+  closeFileTab,
   createBlankDigitalProject,
   NewProjectChoice,
+  openFileTab,
   removeFileFromProject,
   removeModuleFromProject,
   removePackageOrHeaderFromProject,
+  reorderFileTabs,
+  resolveOpenFileIds,
   shouldConfirmBeforeLoadSample,
   shouldConfirmBeforeNewProject,
+  shouldConfirmBeforeOpenCloudProject,
 } from './core/projectLifecycle';
 import { createProjectFromSample, DIGITAL_SAMPLES } from './core/samples';
 import { createSimEngineClient, SimEngineClient } from './core/simClient';
@@ -98,7 +103,10 @@ export const App: React.FC = () => {
   const [conflictModalOpen, setConflictModalOpen] = useState(false);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
   const [pendingReplaceAction, setPendingReplaceAction] = useState<
-    null | { kind: 'new_project' } | { kind: 'load_sample'; sampleId: string; sampleName: string }
+    | null
+    | { kind: 'new_project' }
+    | { kind: 'load_sample'; sampleId: string; sampleName: string }
+    | { kind: 'open_cloud'; projectId: string; projectName?: string }
   >(null);
   const [isPristineBlank, setIsPristineBlank] = useState(false);
 
@@ -336,13 +344,30 @@ export const App: React.FC = () => {
     setPendingReplaceAction({ kind: 'new_project' });
   };
 
+  const openFileIds = useMemo(() => resolveOpenFileIds(project), [project]);
+
   const handleSelectSample = (sampleId: string) => {
-    if (!shouldConfirmBeforeLoadSample(project.files.length)) {
+    if (!shouldConfirmBeforeLoadSample(openFileIds.length)) {
       applySampleProject(sampleId);
       return;
     }
     const sampleName = DIGITAL_SAMPLES.find((s) => s.id === sampleId)?.name ?? sampleId;
     setPendingReplaceAction({ kind: 'load_sample', sampleId, sampleName });
+  };
+
+  const handleRequestOpenCloudProject = (projectId: string) => {
+    const needConfirm = shouldConfirmBeforeOpenCloudProject({
+      targetProjectId: projectId,
+      syncStatus: cloudSync.syncState.status,
+      linkedProjectId: cloudSync.syncState.projectId,
+      isPristineBlank,
+    });
+    if (!needConfirm) {
+      void cloudSync.openCloudProject(projectId);
+      return;
+    }
+    const targetName = cloudSync.cloudProjects.find((p) => p.id === projectId)?.name;
+    setPendingReplaceAction({ kind: 'open_cloud', projectId, projectName: targetName });
   };
 
   const handleReplaceChoice = async (choice: NewProjectChoice) => {
@@ -351,9 +376,13 @@ export const App: React.FC = () => {
       setPendingReplaceAction(null);
       return;
     }
-    const execute = (msg: string) => {
+    const execute = async (msg: string) => {
       if (action.kind === 'load_sample') {
         applySampleProject(action.sampleId, msg);
+      } else if (action.kind === 'open_cloud') {
+        setPendingReplaceAction(null);
+        await cloudSync.openCloudProject(action.projectId);
+        if (msg) notify(msg);
       } else {
         resetToBlankProject(msg);
       }
@@ -361,23 +390,27 @@ export const App: React.FC = () => {
     const doneLabel =
       action.kind === 'load_sample'
         ? `サンプル「${action.sampleName}」を読み込みました`
-        : '新規プロジェクトを作成しました';
+        : action.kind === 'open_cloud'
+          ? `クラウドプロジェクト「${action.projectName ?? ''}」を開きました`
+          : '新規プロジェクトを作成しました';
     if (choice === 'save_cloud') {
       const saved = await cloudSync.saveToCloudNow();
       if (saved) {
-        execute(`クラウドへ保存し、${doneLabel}`);
+        await execute(`クラウドへ保存し、${doneLabel}`);
       }
       return;
     }
     if (choice === 'save_local') {
       handleSaveProjectFile();
-      execute(`ローカルへ保存し、${doneLabel}`);
+      await execute(`ローカルへ保存し、${doneLabel}`);
       return;
     }
-    execute(
+    await execute(
       action.kind === 'load_sample'
         ? `前のタブを閉じてサンプル「${action.sampleName}」を読み込みました`
-        : '前のプロジェクトを破棄し、新規プロジェクトを作成しました',
+        : action.kind === 'open_cloud'
+          ? ''
+          : '前のプロジェクトを破棄し、新規プロジェクトを作成しました',
     );
   };
 
@@ -406,9 +439,18 @@ export const App: React.FC = () => {
     setProject((prev) => ({
       ...prev,
       activeFileId: id,
+      openFileIds: [...resolveOpenFileIds(prev), id],
       topModule: prev.topModule || modName,
       files: [...prev.files, newFile],
     }));
+  };
+
+  const handleCloseTab = (id: string) => {
+    setProject((prev) => closeFileTab(prev, id));
+  };
+
+  const handleReorderTabs = (fromId: string, toId: string) => {
+    setProject((prev) => reorderFileTabs(prev, fromId, toId));
   };
 
   const handleDeleteFile = (id: string) => {
@@ -480,6 +522,7 @@ export const App: React.FC = () => {
       setProject((prev) => ({
         ...prev,
         activeFileId: loaded[0].id,
+        openFileIds: [...resolveOpenFileIds(prev), ...loaded.map((f) => f.id)],
         files: [...prev.files, ...loaded],
       }));
       notify(`${loaded.length} 件の HDL ファイルを読み込みました`);
@@ -579,10 +622,13 @@ export const App: React.FC = () => {
   const codeNode = (
     <CodePanel
       files={project.files}
+      openFileIds={openFileIds}
       activeFileId={project.activeFileId}
-      onSelectFile={(id) => setProject((p) => ({ ...p, activeFileId: id }))}
+      onSelectFile={(id) => setProject((p) => openFileTab(p, id))}
       onUpdateFileContent={handleUpdateFileContent}
       onAddFile={handleAddFile}
+      onCloseTab={handleCloseTab}
+      onReorderTabs={handleReorderTabs}
       onDeleteFile={handleDeleteFile}
       onDeleteModule={handleDeleteModule}
       onDeletePackage={handleDeletePackage}
@@ -593,6 +639,7 @@ export const App: React.FC = () => {
       availableModules={availableModules}
       onChangeTopModule={(top) => setProject((p) => ({ ...p, topModule: top }))}
       diagnostics={simResult?.diagnostics ?? []}
+      outputFiles={simResult?.trace?.outputFiles ?? []}
       onRunSim={() => void runSimForProject(project)}
     />
   );
@@ -701,7 +748,7 @@ export const App: React.FC = () => {
           onRefreshCloudProjects: () => void cloudSync.refreshCloudProjects(),
           onSaveToCloudNow: () => void cloudSync.saveToCloudNow(),
           onSaveAsNewCloudProject: () => void cloudSync.saveAsNewCloudProject(),
-          onOpenCloudProject: (id) => void cloudSync.openCloudProject(id),
+          onOpenCloudProject: (id) => handleRequestOpenCloudProject(id),
           onOpenConflictModal: () => setConflictModalOpen(true),
           onSignOut: () => void cloudSync.signOut(),
         }}
@@ -774,7 +821,12 @@ export const App: React.FC = () => {
               ? pendingReplaceAction.sampleName
               : undefined
           }
-          openTabCount={project.files.length}
+          targetProjectName={
+            pendingReplaceAction.kind === 'open_cloud'
+              ? pendingReplaceAction.projectName
+              : undefined
+          }
+          openTabCount={openFileIds.length}
           projectName={project.name}
           userLoggedIn={Boolean(cloudSync.user)}
           linkedProjectId={cloudSync.syncState.projectId}

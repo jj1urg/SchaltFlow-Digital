@@ -1,11 +1,12 @@
 import React, { useEffect } from 'react';
-import { BookOpen, CloudUpload, Download, FilePlus2, Trash2, X } from 'lucide-react';
+import { BookOpen, CloudUpload, Download, FilePlus2, FolderOpen, Trash2, X } from 'lucide-react';
 import type { CloudSyncStatus } from '../core/cloudSync';
 import type { NewProjectChoice } from '../core/projectLifecycle';
 
 interface NewProjectModalProps {
-  mode?: 'new_project' | 'load_sample';
+  mode?: 'new_project' | 'load_sample' | 'open_cloud';
   sampleName?: string;
+  targetProjectName?: string;
   openTabCount?: number;
   projectName: string;
   userLoggedIn: boolean;
@@ -18,6 +19,7 @@ interface NewProjectModalProps {
 export const NewProjectModal: React.FC<NewProjectModalProps> = ({
   mode = 'new_project',
   sampleName,
+  targetProjectName,
   openTabCount,
   projectName,
   userLoggedIn,
@@ -35,6 +37,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
   }, [busy, onChoice]);
 
   const isSample = mode === 'load_sample';
+  const isOpenCloud = mode === 'open_cloud';
   const isSynced = linkedProjectId !== null && syncStatus === 'synced';
   const statusNote =
     linkedProjectId !== null
@@ -45,7 +48,16 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
           : 'クラウドに未同期の変更があります'
       : '現在はローカルのみに保持されています（クラウド未連携）';
 
-  const actionSuffix = isSample ? 'サンプルを読み込む' : '新規作成';
+  const actionSuffix = isSample
+    ? 'サンプルを読み込む'
+    : isOpenCloud
+      ? 'クラウドプロジェクトを開く'
+      : '新規作成';
+  const targetPhrase = isSample
+    ? 'サンプルを開きます。'
+    : isOpenCloud
+      ? '選択したクラウドプロジェクトを開きます。'
+      : '新しいまっさらなプロジェクトを開きます。';
 
   return (
     <div
@@ -65,6 +77,8 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
           <div className="modal-title" id="new-project-modal-title">
             {isSample ? (
               <BookOpen size={17} className="accent-blue" />
+            ) : isOpenCloud ? (
+              <FolderOpen size={17} className="accent-blue" />
             ) : (
               <FilePlus2 size={17} className="accent-blue" />
             )}
@@ -73,7 +87,11 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                 ? sampleName
                   ? `サンプル「${sampleName}」を読み込む`
                   : 'サンプルを読み込む'
-                : '新規プロジェクトを作成'}
+                : isOpenCloud
+                  ? targetProjectName
+                    ? `クラウドプロジェクト「${targetProjectName}」を開く`
+                    : 'クラウドプロジェクトを開く'
+                  : '新規プロジェクトを作成'}
             </span>
           </div>
           <button
@@ -95,6 +113,11 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                 {openTabCount && openTabCount > 0 ? ` ${openTabCount} 件の` : ''}
                 HDL タブ（プロジェクト「<strong>{projectName || 'Untitled'}</strong>
                 」）を消してサンプルを読み込んでもよろしいですか？
+              </>
+            ) : isOpenCloud ? (
+              <>
+                現在のプロジェクト「<strong>{projectName || 'Untitled'}</strong>
+                」はクラウドに未同期です。別のクラウドプロジェクトを開く前にどう扱うか選択してください。
               </>
             ) : (
               <>
@@ -120,8 +143,8 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
               <span>
                 {userLoggedIn
                   ? linkedProjectId
-                    ? `現在の変更をクラウドへ同期してから、${isSample ? 'サンプルを開きます。' : '新しいまっさらなプロジェクトを開きます。'}`
-                    : `現在のプロジェクトをクラウドへ新規保存してから、${isSample ? 'サンプルを開きます。' : '新しいプロジェクトを開きます。'}`
+                    ? `現在の変更をクラウドへ同期してから、${targetPhrase}`
+                    : `現在のプロジェクトをクラウドへ新規保存してから、${targetPhrase}`
                   : 'ダッシュボード (/) からサインインするとクラウド保存が利用できます。'}
               </span>
             </button>
@@ -136,10 +159,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                 <Download size={15} />
                 <strong>ローカルに保存 (.sdproj.json) して{actionSuffix}</strong>
               </div>
-              <span>
-                現在のプロジェクトファイルを端末にダウンロードしてから、
-                {isSample ? 'サンプルを開きます。' : '新しいプロジェクトを開きます。'}
-              </span>
+              <span>現在のプロジェクトファイルを端末にダウンロードしてから、{targetPhrase}</span>
             </button>
 
             <button
@@ -158,8 +178,8 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
               </div>
               <span>
                 {isSynced
-                  ? `同期済みの現在タブを閉じて、${isSample ? 'サンプルへ切り替えます。' : 'まっさらな初期プロジェクトへ切り替えます。'}`
-                  : `現在の編集内容を保存せず破棄し、${isSample ? 'サンプルへ切り替えます。' : 'まっさらな初期プロジェクトへ切り替えます。'}`}
+                  ? `同期済みの現在タブを閉じて、${targetPhrase}`
+                  : `現在の編集内容を保存せず破棄し、${targetPhrase}`}
               </span>
             </button>
           </div>

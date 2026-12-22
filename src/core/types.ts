@@ -30,6 +30,8 @@ export interface DigitalProject {
   name: string;
   topModule: string;
   activeFileId: string;
+  /** Ordered list of file IDs currently open in the upper tab bar (undefined => all files open) */
+  openFileIds?: string[];
   files: HdlSourceFile[];
   watchedSignals: string[];
   settings: DigitalProjectSettings;
@@ -240,6 +242,10 @@ export interface ModuleAst {
   functions: FunctionAst[];
   tasks: TaskAst[];
   generates: GenerateItemAst[];
+  /** Module simulation time unit in nanoseconds (default 1 = 1ns) */
+  timeUnitNs?: number;
+  /** Formatted timescale string (e.g. '1ns/1ps', '10ns/1ns') */
+  timescale?: string;
 }
 
 export interface ParsedDesign {
@@ -248,6 +254,9 @@ export interface ParsedDesign {
   globalTypedefs: Record<string, TypedefAst>;
   modules: Record<string, ModuleAst>;
   moduleOrder: string[];
+  /** First detected file-level timescale directive (if any) */
+  timescale?: string;
+  timeUnitNs?: number;
   diagnostics: Diagnostic[];
 }
 
@@ -304,7 +313,13 @@ export type StmtAst =
         | '$warning'
         | '$info'
         | '$readmemh'
-        | '$readmemb';
+        | '$readmemb'
+        | '$fdisplay'
+        | '$fwrite'
+        | '$fstrobe'
+        | '$fclose'
+        | '$dumpfile'
+        | '$dumpvars';
       args: ExprAst[];
     };
 
@@ -332,6 +347,7 @@ export type ExprAst =
   | { kind: 'unary'; op: string; arg: ExprAst }
   | { kind: 'binary'; op: string; left: ExprAst; right: ExprAst }
   | { kind: 'inside'; expr: ExprAst; items: InsideItemAst[] }
+  | { kind: 'size_cast'; size: ExprAst; expr: ExprAst }
   | { kind: 'ternary'; cond: ExprAst; thenExpr: ExprAst; elseExpr: ExprAst };
 
 // --- Elaborated Design (for Simulator + 3-View Visualizer) ---
@@ -447,6 +463,10 @@ export interface ElaboratedDesign {
   inoutAliases: Record<string, string>;
   /** Maps interface port member paths to their canonical interface instance signal paths */
   signalAliases: Record<string, string>;
+  /** Per-instance simulation time unit in nanoseconds (from `timescale / timeunit) */
+  instanceTimeUnits: Record<string, number>;
+  /** Effective timescale label for top module (e.g. '1ns/1ps') */
+  timescale: string;
   fsms: FsmGraph[];
   diagnostics: Diagnostic[];
 }
@@ -480,6 +500,14 @@ export interface ConsoleEntry {
   level: 'info' | 'warn' | 'finish';
 }
 
+export interface SimOutputFile {
+  name: string;
+  content: string;
+  kind: 'text' | 'vcd';
+  lineCount: number;
+  byteSize: number;
+}
+
 export interface SimTrace {
   topModule: string;
   endTime: number;
@@ -490,6 +518,7 @@ export interface SimTrace {
   processHits: Record<number, string[]>;
   fsmTransitions: Record<string, FsmTransitionEvent[]>;
   console: ConsoleEntry[];
+  outputFiles?: SimOutputFile[];
 }
 
 export interface TimeSnapshot {

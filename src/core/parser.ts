@@ -1,3 +1,4 @@
+import { parseTimescaleUnitNs } from './simConfig';
 import type {
   AssignAst,
   DeclAst,
@@ -35,6 +36,8 @@ interface Token {
   value: string;
   line: number;
   file: string;
+  timescale?: string;
+  timeUnitNs?: number;
 }
 
 const PRIMITIVE_TYPES = new Set([
@@ -192,13 +195,26 @@ function stripCommentsPreserveLines(src: string): string {
   return out;
 }
 
+function parseTimescaleDirective(line: string): { timescale: string; timeUnitNs: number } | null {
+  const m = line.match(
+    /^`timescale\s+(\d+(?:\.\d+)?\s*(?:fs|ps|ns|us|ms|s))\s*\/\s*(\d+(?:\.\d+)?\s*(?:fs|ps|ns|us|ms|s))/i,
+  );
+  if (!m) return null;
+  const unitStr = m[1].replace(/\s+/g, '');
+  const precStr = m[2].replace(/\s+/g, '');
+  const unitNs = parseTimescaleUnitNs(unitStr);
+  if (unitNs === null) return null;
+  return { timescale: `${unitStr}/${precStr}`, timeUnitNs: unitNs };
+}
+
 function preprocessSingleFile(
   file: HdlSourceFile,
   fileByName: Map<string, HdlSourceFile>,
   defines: Map<string, MacroDef>,
   diagnostics: Diagnostic[],
   includeStack: Set<string>,
-): { text: string; file: string }[] {
+  activeTimescale: { timescale?: string; timeUnitNs?: number },
+): { text: string; file: string; timescale?: string; timeUnitNs?: number }[] {
   if (includeStack.has(file.name)) {
     diagnostics.push({
       severity: 'error',
@@ -210,8 +226,10 @@ function preprocessSingleFile(
   includeStack.add(file.name);
   const cleaned = stripCommentsPreserveLines(file.content);
   const lines = cleaned.split(/\r?\n/);
-  const chunks: { text: string; file: string }[] = [];
+  const chunks: { text: string; file: string; timescale?: string; timeUnitNs?: number }[] = [];
   let buf: string[] = [];
+  let chunkTimescale = activeTimescale.timescale;
+  let chunkTimeUnitNs = activeTimescale.timeUnitNs;
   const condStack: { active: boolean; matched: boolean; parentActive: boolean }[] = [];
 
   const isActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
@@ -278,7 +296,29 @@ function preprocessSingleFile(
       continue;
     }
 
-    if (trimmed.startsWith('`timescale') || trimmed.startsWith('`default_nettype')) {
+    if (trimmed.startsWith('`timescale')) {
+      const parsedTs = parseTimescaleDirective(trimmed);
+      if (parsedTs) {
+        if (buf.length > 0) {
+          chunks.push({
+            text: buf.join('\n'),
+            file: file.name,
+            timescale: chunkTimescale,
+            timeUnitNs: chunkTimeUnitNs,
+          });
+          buf = [];
+        }
+        activeTimescale.timescale = parsedTs.timescale;
+        activeTimescale.timeUnitNs = parsedTs.timeUnitNs;
+        chunkTimescale = parsedTs.timescale;
+        chunkTimeUnitNs = parsedTs.timeUnitNs;
+      }
+      buf.push('');
+      for (let k = 0; k < continuationBlanks; k++) buf.push('');
+      continue;
+    }
+
+    if (trimmed.startsWith('`default_nettype')) {
       buf.push('');
       for (let k = 0; k < continuationBlanks; k++) buf.push('');
       continue;
@@ -316,7 +356,12 @@ function preprocessSingleFile(
     const incMatch = trimmed.match(/^`include\s+"([^"]+)"/);
     if (incMatch) {
       if (buf.length > 0) {
-        chunks.push({ text: buf.join('\n'), file: file.name });
+        chunks.push({
+          text: buf.join('\n'),
+          file: file.name,
+          timescale: chunkTimescale,
+          timeUnitNs: chunkTimeUnitNs,
+        });
         buf = [];
       }
       const incName = incMatch[1];
@@ -330,8 +375,17 @@ function preprocessSingleFile(
         });
       } else {
         chunks.push(
-          ...preprocessSingleFile(incFile, fileByName, defines, diagnostics, includeStack),
+          ...preprocessSingleFile(
+            incFile,
+            fileByName,
+            defines,
+            diagnostics,
+            includeStack,
+            activeTimescale,
+          ),
         );
+        chunkTimescale = activeTimescale.timescale;
+        chunkTimeUnitNs = activeTimescale.timeUnitNs;
       }
       continue;
     }
@@ -341,7 +395,12 @@ function preprocessSingleFile(
   }
 
   if (buf.length > 0) {
-    chunks.push({ text: buf.join('\n'), file: file.name });
+    chunks.push({
+      text: buf.join('\n'),
+      file: file.name,
+      timescale: chunkTimescale,
+      timeUnitNs: chunkTimeUnitNs,
+    });
   }
   includeStack.delete(file.name);
   return chunks;
@@ -373,11 +432,14 @@ const TWO_CHAR_OPS = new Set([
   '->',
 ]);
 
-function tokenize(chunks: { text: string; file: string }[]): Token[] {
+function tokenize(
+  chunks: { text: string; file: string; timescale?: string; timeUnitNs?: number }[],
+): Token[] {
   const tokens: Token[] = [];
 
   for (const chunk of chunks) {
     const s = chunk.text;
+    const startIdx = tokens.length;
     let i = 0;
     let line = 1;
     while (i < s.length) {
@@ -476,6 +538,12 @@ function tokenize(chunks: { text: string; file: string }[]): Token[] {
       }
       tokens.push({ type: 'op', value: ch, line, file: chunk.file });
       i++;
+    }
+    if (chunk.timescale || chunk.timeUnitNs !== undefined) {
+      for (let ti = startIdx; ti < tokens.length; ti++) {
+        tokens[ti].timescale = chunk.timescale;
+        tokens[ti].timeUnitNs = chunk.timeUnitNs;
+      }
     }
   }
 
@@ -880,8 +948,13 @@ class SvParser {
   }
 
   private parseModule(): ModuleAst | null {
+    const modStartTok = this.peek();
     this.expect('module');
     const name = this.next().value;
+    let timeUnitNs: number | undefined = modStartTok.timeUnitNs;
+    let timescale: string | undefined = modStartTok.timescale;
+    let timeUnitStr: string | undefined;
+    let timePrecStr: string | undefined;
     const imports: string[] = [];
     const params: ParamAst[] = [];
     const ports: PortAst[] = [];
@@ -999,7 +1072,23 @@ class SvParser {
       if (tok.value === 'import') {
         imports.push(...this.parseImportStmt());
       } else if (tok.value === 'timeunit' || tok.value === 'timeprecision') {
-        this.skipUntil(';');
+        const kw = this.next().value;
+        let rawUnit = '';
+        while (this.peek().type !== 'eof' && this.peek().value !== ';') {
+          rawUnit += this.next().value;
+        }
+        this.match(';');
+        if (kw === 'timeunit') {
+          const parts = rawUnit.split('/');
+          const uNs = parseTimescaleUnitNs(parts[0]);
+          if (uNs !== null) {
+            timeUnitNs = uNs;
+            timeUnitStr = parts[0].trim();
+            if (parts[1]) timePrecStr = parts[1].trim();
+          }
+        } else if (kw === 'timeprecision' && rawUnit.trim()) {
+          timePrecStr = rawUnit.trim();
+        }
       } else if (tok.value === 'typedef') {
         const td = this.parseTypedef();
         if (td) {
@@ -1086,6 +1175,10 @@ class SvParser {
     this.match('endmodule');
     if (this.match(':')) this.next();
 
+    if (timeUnitStr) {
+      timescale = timePrecStr ? `${timeUnitStr}/${timePrecStr}` : timeUnitStr;
+    }
+
     return {
       name,
       imports,
@@ -1099,6 +1192,8 @@ class SvParser {
       functions,
       tasks,
       generates,
+      timeUnitNs,
+      timescale,
     };
   }
 
@@ -1838,7 +1933,13 @@ class SvParser {
         sysName === '$warning' ||
         sysName === '$info' ||
         sysName === '$readmemh' ||
-        sysName === '$readmemb'
+        sysName === '$readmemb' ||
+        sysName === '$fdisplay' ||
+        sysName === '$fwrite' ||
+        sysName === '$fstrobe' ||
+        sysName === '$fclose' ||
+        sysName === '$dumpfile' ||
+        sysName === '$dumpvars'
       ) {
         return { kind: 'sys', name: sysName, args };
       }
@@ -2182,6 +2283,14 @@ class SvParser {
     const tok = this.peek();
     if (tok.type === 'num') {
       this.next();
+      // SystemVerilog numeric size cast: `64'(expr)` or `32'(a + b)`
+      if (this.peek().value === "'" && this.peek(1).value === '(') {
+        this.next(); // '\''
+        this.next(); // '('
+        const inner = this.parseExpr();
+        this.expect(')', 'size cast');
+        return { kind: 'size_cast', size: { kind: 'lit', raw: tok.value }, expr: inner };
+      }
       return { kind: 'lit', raw: tok.value };
     }
     if (tok.type === 'real') {
@@ -2260,10 +2369,19 @@ class SvParser {
     }
     if (tok.type === 'id') {
       this.next();
-      // Support `pkg::CONST` or `pkg::func(...)`
+      // Preserve package qualifier for `pkg::CONST` or `pkg::func(...)` so modules work even without `import pkg::*;`
       let name = tok.value;
       if (this.match('::')) {
-        name = this.next().value;
+        const member = this.next().value;
+        name = `${name}::${member}`;
+      }
+      // SystemVerilog parameter size cast: `NCO_ACC_WIDTH'(expr)`
+      if (this.peek().value === "'" && this.peek(1).value === '(') {
+        this.next(); // '\''
+        this.next(); // '('
+        const inner = this.parseExpr();
+        this.expect(')', 'size cast');
+        return { kind: 'size_cast', size: { kind: 'id', name }, expr: inner };
       }
       if (this.match('(')) {
         const args: ExprAst[] = [];
@@ -2289,7 +2407,10 @@ export function parseHdlProject(files: HdlSourceFile[]): ParsedDesign {
     fileByName.set(f.name, f);
   }
   const defines = new Map<string, MacroDef>();
-  const allChunks: { text: string; file: string }[] = [];
+  const allChunks: { text: string; file: string; timescale?: string; timeUnitNs?: number }[] = [];
+  const activeTimescale: { timescale?: string; timeUnitNs?: number } = {};
+  let firstTimescale: string | undefined;
+  let firstTimeUnitNs: number | undefined;
 
   // Process packages/interfaces/headers first so typedef & interface names are known when parsing modules
   const ordered = [...files].sort((a, b) => {
@@ -2307,10 +2428,26 @@ export function parseHdlProject(files: HdlSourceFile[]): ParsedDesign {
     if (f.name.endsWith('.svh') && !/\b(module|package|interface|typedef)\b/.test(f.content)) {
       continue;
     }
-    allChunks.push(...preprocessSingleFile(f, fileByName, defines, diagnostics, new Set()));
+    // Each file starts with its own local timescale unless specified inside it
+    const fileTs: { timescale?: string; timeUnitNs?: number } = {};
+    const fileChunks = preprocessSingleFile(f, fileByName, defines, diagnostics, new Set(), fileTs);
+    if (!firstTimescale && fileTs.timescale) {
+      firstTimescale = fileTs.timescale;
+      firstTimeUnitNs = fileTs.timeUnitNs;
+    }
+    if (fileTs.timescale) {
+      activeTimescale.timescale = fileTs.timescale;
+      activeTimescale.timeUnitNs = fileTs.timeUnitNs;
+    }
+    allChunks.push(...fileChunks);
   }
 
   const tokens = tokenize(allChunks);
   const parser = new SvParser(tokens, diagnostics);
-  return parser.parseDesign();
+  const design = parser.parseDesign();
+  if (firstTimescale) {
+    design.timescale = firstTimescale;
+    design.timeUnitNs = firstTimeUnitNs;
+  }
+  return design;
 }

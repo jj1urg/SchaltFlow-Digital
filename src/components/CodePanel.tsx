@@ -1,11 +1,14 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   ChevronDown,
   ChevronRight,
   Cpu,
+  Database,
+  Download,
   FileCode2,
+  FileOutput,
   FolderGit2,
   Layers,
   Package,
@@ -13,14 +16,31 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
+import {
+  copyCurrentLine,
+  cutCurrentLine,
+  deleteSelectedLines,
+  duplicateSelectedLines,
+  type EditorEditResult,
+  indentSelection,
+  insertAutoIndentedNewline,
+  moveSelectedLines,
+  toggleLineComment,
+} from '../core/hdlEditor';
 import {
   buildDigitalModuleTree,
   type DigitalModuleTreeNode,
   type DigitalPackageEntry,
 } from '../core/moduleTree';
 import { DIGITAL_SAMPLES } from '../core/samples';
-import type { Diagnostic, HdlSourceFile } from '../core/types';
+import type { Diagnostic, HdlSourceFile, SimOutputFile } from '../core/types';
+import {
+  computeVirtualWindow,
+  formatByteSize,
+  isHugeFileForVirtualViewer,
+} from '../core/virtualText';
 
 const HDL_KEYWORDS = new Set([
   'module',
@@ -204,12 +224,147 @@ function highlightHdlLines(source: string): React.ReactNode[][] {
   });
 }
 
+const VIRTUAL_LINE_HEIGHT = 20;
+
+interface VirtualizedTextViewProps {
+  fileName: string;
+  content: string;
+  readOnlyReason: string;
+  onDownload: () => void;
+  onBackToSource?: () => void;
+}
+
+const VirtualizedTextView: React.FC<VirtualizedTextViewProps> = ({
+  fileName,
+  content,
+  readOnlyReason,
+  onDownload,
+  onBackToSource,
+}) => {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(420);
+  const [jumpInput, setJumpInput] = useState('');
+
+  const lines = useMemo(() => content.split('\n'), [content]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const measure = () => setViewportH(Math.max(120, el.clientHeight));
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+      setScrollTop(0);
+    }
+  }, [fileName]);
+
+  const win = useMemo(
+    () => computeVirtualWindow(lines.length, scrollTop, viewportH, VIRTUAL_LINE_HEIGHT, 35),
+    [lines.length, scrollTop, viewportH],
+  );
+
+  const visibleLines = useMemo(
+    () => lines.slice(win.startLine, win.endLine),
+    [lines, win.startLine, win.endLine],
+  );
+
+  const handleJump = (e: React.FormEvent) => {
+    e.preventDefault();
+    const n = Number.parseInt(jumpInput, 10);
+    if (!Number.isFinite(n) || n < 1) return;
+    const clamped = Math.min(lines.length, Math.max(1, n));
+    const nextTop = (clamped - 1) * VIRTUAL_LINE_HEIGHT;
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = nextTop;
+      setScrollTop(nextTop);
+    }
+  };
+
+  return (
+    <div className="virtual-viewer">
+      <div className="virtual-viewer-bar">
+        <div className="virtual-viewer-meta">
+          <span className="virtual-viewer-name">{fileName}</span>
+          <span className="virtual-viewer-stat">
+            {lines.length.toLocaleString()} 行 · {formatByteSize(content.length)}
+          </span>
+          <span className="virtual-viewer-badge">{readOnlyReason}</span>
+        </div>
+        <div className="virtual-viewer-actions">
+          <form className="virtual-jump-form" onSubmit={handleJump}>
+            <input
+              type="number"
+              min={1}
+              max={lines.length}
+              value={jumpInput}
+              onChange={(e) => setJumpInput(e.target.value)}
+              placeholder="行へ移動"
+              aria-label="指定行へジャンプ"
+            />
+          </form>
+          <button
+            type="button"
+            className="code-tab-action-btn"
+            onClick={onDownload}
+            title={`${fileName} をダウンロード`}
+          >
+            <Download size={12} />
+            <span>保存</span>
+          </button>
+          {onBackToSource && (
+            <button
+              type="button"
+              className="code-tab-action-btn"
+              onClick={onBackToSource}
+              title="HDL ソース表示へ戻る"
+            >
+              <span>ソースへ戻る</span>
+            </button>
+          )}
+        </div>
+      </div>
+      <div
+        ref={scrollRef}
+        className="virtual-viewer-scroll"
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+      >
+        <div style={{ height: win.totalHeightPx, position: 'relative' }}>
+          <div style={{ transform: `translateY(${win.topSpacerPx}px)` }}>
+            {visibleLines.map((line, i) => {
+              const ln = win.startLine + i + 1;
+              return (
+                <div key={ln} className="virtual-viewer-row">
+                  <span className="virtual-viewer-ln">{ln}</span>
+                  <span className="virtual-viewer-txt">{line || ' '}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 interface CodePanelProps {
   files: HdlSourceFile[];
+  openFileIds: string[];
   activeFileId: string;
   onSelectFile: (id: string) => void;
   onUpdateFileContent: (id: string, content: string) => void;
   onAddFile: () => void;
+  onCloseTab: (id: string) => void;
+  onReorderTabs: (fromId: string, toId: string) => void;
   onDeleteFile: (id: string) => void;
   onDeleteModule: (moduleName: string, fileId?: string) => void;
   onDeletePackage: (entry: DigitalPackageEntry) => void;
@@ -220,15 +375,19 @@ interface CodePanelProps {
   availableModules: string[];
   onChangeTopModule: (name: string) => void;
   diagnostics: Diagnostic[];
+  outputFiles?: SimOutputFile[];
   onRunSim: () => void;
 }
 
 export const CodePanel: React.FC<CodePanelProps> = ({
   files,
+  openFileIds,
   activeFileId,
   onSelectFile,
   onUpdateFileContent,
   onAddFile,
+  onCloseTab,
+  onReorderTabs,
   onDeleteFile,
   onDeleteModule,
   onDeletePackage,
@@ -239,6 +398,7 @@ export const CodePanel: React.FC<CodePanelProps> = ({
   availableModules,
   onChangeTopModule,
   diagnostics,
+  outputFiles = [],
   onRunSim,
 }) => {
   const uploadRef = useRef<HTMLInputElement>(null);
@@ -246,10 +406,26 @@ export const CodePanel: React.FC<CodePanelProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
+  const [previewOutputName, setPreviewOutputName] = useState<string | null>(null);
+  const [dragTabId, setDragTabId] = useState<string | null>(null);
+  const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
+  const undoStackRef = useRef<Map<string, { value: string; s: number; e: number }[]>>(new Map());
+  const redoStackRef = useRef<Map<string, { value: string; s: number; e: number }[]>>(new Map());
 
-  const activeFile = useMemo(
-    () => files.find((f) => f.id === activeFileId) ?? files[0],
-    [files, activeFileId],
+  const openFiles = useMemo(() => {
+    const byId = new Map(files.map((f) => [f.id, f]));
+    return openFileIds.map((id) => byId.get(id)).filter((f): f is HdlSourceFile => Boolean(f));
+  }, [files, openFileIds]);
+
+  const activeFile = useMemo(() => {
+    if (openFiles.length === 0) return undefined;
+    return openFiles.find((f) => f.id === activeFileId) ?? openFiles[0];
+  }, [openFiles, activeFileId]);
+
+  const activeOutputFile = useMemo(
+    () =>
+      previewOutputName ? (outputFiles.find((f) => f.name === previewOutputName) ?? null) : null,
+    [outputFiles, previewOutputName],
   );
 
   const moduleTree = useMemo(
@@ -258,13 +434,38 @@ export const CodePanel: React.FC<CodePanelProps> = ({
   );
 
   const hasTreeEntries = Boolean(
-    moduleTree.root || moduleTree.orphans.length > 0 || moduleTree.packages.length > 0,
+    moduleTree.root ||
+    moduleTree.orphans.length > 0 ||
+    moduleTree.packages.length > 0 ||
+    moduleTree.dataFiles.length > 0 ||
+    outputFiles.length > 0,
+  );
+
+  const isActiveFileHuge = useMemo(
+    () => Boolean(activeFile && isHugeFileForVirtualViewer(activeFile.name, activeFile.content)),
+    [activeFile],
   );
 
   const highlightedLines = useMemo(
-    () => highlightHdlLines(activeFile?.content ?? ''),
-    [activeFile?.content],
+    () =>
+      isActiveFileHuge || activeOutputFile ? [] : highlightHdlLines(activeFile?.content ?? ''),
+    [activeFile?.content, isActiveFileHuge, activeOutputFile],
   );
+
+  const downloadTextFile = (name: string, content: string) => {
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const selectProjectFile = (id: string) => {
+    setPreviewOutputName(null);
+    onSelectFile(id);
+  };
 
   const errorLines = useMemo(() => {
     const set = new Set<number>();
@@ -297,7 +498,7 @@ export const CodePanel: React.FC<CodePanelProps> = ({
           className={`code-tree-row ${isActiveFile ? 'active' : ''}`}
           style={{ paddingLeft: 8 + depth * 14 }}
           onClick={() => {
-            if (node.fileId) onSelectFile(node.fileId);
+            if (node.fileId) selectProjectFile(node.fileId);
           }}
           title={`${node.moduleName}${node.fileName ? ` (${node.fileName})` : ''}`}
         >
@@ -364,22 +565,160 @@ export const CodePanel: React.FC<CodePanelProps> = ({
     );
   };
 
+  const pushUndoSnapshot = (fileId: string, value: string, s: number, e: number) => {
+    let stack = undoStackRef.current.get(fileId);
+    if (!stack) {
+      stack = [];
+      undoStackRef.current.set(fileId, stack);
+    }
+    stack.push({ value, s, e });
+    if (stack.length > 100) stack.shift();
+    redoStackRef.current.set(fileId, []);
+  };
+
+  const applyEditorResult = (el: HTMLTextAreaElement, res: EditorEditResult) => {
+    if (!activeFile) return;
+    if (res.value !== activeFile.content) {
+      pushUndoSnapshot(activeFile.id, activeFile.content, el.selectionStart, el.selectionEnd);
+      onUpdateFileContent(activeFile.id, res.value);
+    }
+    if (res.clipboardText !== undefined) {
+      void navigator.clipboard?.writeText(res.clipboardText).catch(() => undefined);
+    }
+    window.requestAnimationFrame(() => {
+      el.selectionStart = res.selectionStart;
+      el.selectionEnd = res.selectionEnd;
+    });
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    const el = e.currentTarget;
+    const mod = e.ctrlKey || e.metaKey;
+    const k = e.key.toLowerCase();
+
+    if (mod && e.key === 'Enter') {
       e.preventDefault();
       onRunSim();
       return;
     }
-    if (e.key === 'Tab' && activeFile) {
+    if (!activeFile) return;
+
+    // Undo / Redo inside HDL editor (per file)
+    if (mod && k === 'z' && !e.shiftKey) {
+      const undoStack = undoStackRef.current.get(activeFile.id);
+      const prevSnap = undoStack?.pop();
+      if (prevSnap) {
+        e.preventDefault();
+        let redoStack = redoStackRef.current.get(activeFile.id);
+        if (!redoStack) {
+          redoStack = [];
+          redoStackRef.current.set(activeFile.id, redoStack);
+        }
+        redoStack.push({
+          value: activeFile.content,
+          s: el.selectionStart,
+          e: el.selectionEnd,
+        });
+        onUpdateFileContent(activeFile.id, prevSnap.value);
+        window.requestAnimationFrame(() => {
+          el.selectionStart = prevSnap.s;
+          el.selectionEnd = prevSnap.e;
+        });
+      }
+      return;
+    }
+    if ((mod && k === 'y') || (mod && e.shiftKey && k === 'z')) {
+      const redoStack = redoStackRef.current.get(activeFile.id);
+      const nextSnap = redoStack?.pop();
+      if (nextSnap) {
+        e.preventDefault();
+        let undoStack = undoStackRef.current.get(activeFile.id);
+        if (!undoStack) {
+          undoStack = [];
+          undoStackRef.current.set(activeFile.id, undoStack);
+        }
+        undoStack.push({
+          value: activeFile.content,
+          s: el.selectionStart,
+          e: el.selectionEnd,
+        });
+        onUpdateFileContent(activeFile.id, nextSnap.value);
+        window.requestAnimationFrame(() => {
+          el.selectionStart = nextSnap.s;
+          el.selectionEnd = nextSnap.e;
+        });
+      }
+      return;
+    }
+
+    // Tab / Shift+Tab: Indent / Outdent
+    if (e.key === 'Tab') {
       e.preventDefault();
-      const ta = e.currentTarget;
-      const start = ta.selectionStart;
-      const end = ta.selectionEnd;
-      const next = `${activeFile.content.slice(0, start)}  ${activeFile.content.slice(end)}`;
-      onUpdateFileContent(activeFile.id, next);
-      window.requestAnimationFrame(() => {
-        ta.selectionStart = ta.selectionEnd = start + 2;
-      });
+      applyEditorResult(
+        el,
+        indentSelection(activeFile.content, el.selectionStart, el.selectionEnd, e.shiftKey),
+      );
+      return;
+    }
+
+    // Enter: Smart auto-indent
+    if (e.key === 'Enter' && !mod && !e.altKey) {
+      e.preventDefault();
+      applyEditorResult(
+        el,
+        insertAutoIndentedNewline(activeFile.content, el.selectionStart, el.selectionEnd),
+      );
+      return;
+    }
+
+    // Ctrl/Cmd+X with empty selection: Cut entire current line (VS Code)
+    if (mod && !e.shiftKey && !e.altKey && k === 'x') {
+      const res = cutCurrentLine(activeFile.content, el.selectionStart, el.selectionEnd);
+      if (res) {
+        e.preventDefault();
+        applyEditorResult(el, res);
+      }
+      return;
+    }
+
+    // Ctrl/Cmd+C with empty selection: Copy entire current line (VS Code)
+    if (mod && !e.shiftKey && !e.altKey && k === 'c') {
+      const copied = copyCurrentLine(activeFile.content, el.selectionStart, el.selectionEnd);
+      if (copied !== null) {
+        e.preventDefault();
+        void navigator.clipboard?.writeText(copied).catch(() => undefined);
+      }
+      return;
+    }
+
+    // Ctrl/Cmd+Shift+K: Delete current/selected lines (VS Code)
+    if (mod && e.shiftKey && k === 'k') {
+      e.preventDefault();
+      applyEditorResult(
+        el,
+        deleteSelectedLines(activeFile.content, el.selectionStart, el.selectionEnd),
+      );
+      return;
+    }
+
+    // Ctrl/Cmd+/: Toggle line comment `// ` (VS Code)
+    if (mod && !e.altKey && e.key === '/') {
+      e.preventDefault();
+      applyEditorResult(
+        el,
+        toggleLineComment(activeFile.content, el.selectionStart, el.selectionEnd),
+      );
+      return;
+    }
+
+    // Alt+Up / Alt+Down: Move lines; Shift+Alt+Up / Down: Duplicate lines (VS Code)
+    if (e.altKey && !mod && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault();
+      const dir: -1 | 1 = e.key === 'ArrowUp' ? -1 : 1;
+      const res = e.shiftKey
+        ? duplicateSelectedLines(activeFile.content, el.selectionStart, el.selectionEnd, dir)
+        : moveSelectedLines(activeFile.content, el.selectionStart, el.selectionEnd, dir);
+      applyEditorResult(el, res);
     }
   };
 
@@ -442,18 +781,47 @@ export const CodePanel: React.FC<CodePanelProps> = ({
         </div>
       </div>
 
-      {/* File Tabs + inline New / Upload buttons (matching Logic & Analog tab bar) */}
+      {/* File Tabs (draggable reorder + inline 新規HDL right after tabs, 読込 on right) */}
       <div className="code-tabs-bar">
         <div className="code-tabs" role="tablist">
-          {files.map((f) => {
+          {openFiles.map((f) => {
             const active = f.id === activeFile?.id;
+            const isDragOver = dragOverTabId === f.id && dragTabId !== f.id;
             return (
               <div
                 key={f.id}
                 role="tab"
                 aria-selected={active}
-                className={`code-tab ${active ? 'active' : ''}`}
-                onClick={() => onSelectFile(f.id)}
+                draggable
+                className={`code-tab ${active && !activeOutputFile ? 'active' : ''} ${dragTabId === f.id ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''}`}
+                onClick={() => selectProjectFile(f.id)}
+                onDragStart={(e) => {
+                  setDragTabId(f.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', f.id);
+                }}
+                onDragOver={(e) => {
+                  if (!dragTabId || dragTabId === f.id) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverTabId !== f.id) setDragOverTabId(f.id);
+                }}
+                onDragLeave={() => {
+                  if (dragOverTabId === f.id) setDragOverTabId(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const fromId = dragTabId || e.dataTransfer.getData('text/plain');
+                  if (fromId && fromId !== f.id) {
+                    onReorderTabs(fromId, f.id);
+                  }
+                  setDragTabId(null);
+                  setDragOverTabId(null);
+                }}
+                onDragEnd={() => {
+                  setDragTabId(null);
+                  setDragOverTabId(null);
+                }}
               >
                 <span className="code-tab-name">{f.name}</span>
                 <button
@@ -461,34 +829,33 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                   className="code-tab-del"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onDeleteFile(f.id);
+                    onCloseTab(f.id);
                   }}
-                  title={`${f.name} を削除`}
-                  aria-label={`${f.name} を削除`}
+                  title={`${f.name} のタブを閉じる（モジュール階層ツリーに残ります）`}
+                  aria-label={`${f.name} のタブを閉じる`}
                 >
-                  <Trash2 size={11} />
+                  <X size={11} />
                 </button>
               </div>
             );
           })}
-        </div>
-        <div className="code-tabs-actions">
           <button
             type="button"
-            className="code-tab-action-btn"
+            className="code-tab-new-inline"
             onClick={onAddFile}
             data-tooltip="新規 HDL ファイルを追加"
-            data-tooltip-align="right"
             aria-label="新規 HDL ファイルを追加"
           >
             <Plus size={12} />
             <span>新規HDL</span>
           </button>
+        </div>
+        <div className="code-tabs-actions">
           <button
             type="button"
             className="code-tab-action-btn"
             onClick={() => uploadRef.current?.click()}
-            data-tooltip=".sv / .v / .svh ファイルを読み込み"
+            data-tooltip=".sv / .v / .svh / .mem ファイルを読み込み"
             data-tooltip-align="right"
             aria-label="HDL ファイルを読み込み"
           >
@@ -517,9 +884,9 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                   return (
                     <div
                       key={`${pkg.kind}:${pkg.name}`}
-                      className={`code-tree-row ${isActive ? 'active' : ''}`}
+                      className={`code-tree-row ${isActive && !activeOutputFile ? 'active' : ''}`}
                       style={{ paddingLeft: 10 }}
-                      onClick={() => onSelectFile(pkg.fileId)}
+                      onClick={() => selectProjectFile(pkg.fileId)}
                       title={`${pkg.name} (${pkg.fileName})`}
                     >
                       <Package size={12} className="code-tree-icon pkg" />
@@ -545,6 +912,78 @@ export const CodePanel: React.FC<CodePanelProps> = ({
               </div>
             )}
 
+            {moduleTree.dataFiles.length > 0 && (
+              <div className="code-tree-section">
+                <div className="code-tree-heading">データファイル</div>
+                {moduleTree.dataFiles.map((df) => {
+                  const isActive = df.fileId === activeFile?.id && !activeOutputFile;
+                  return (
+                    <div
+                      key={df.fileId}
+                      className={`code-tree-row ${isActive ? 'active' : ''}`}
+                      style={{ paddingLeft: 10 }}
+                      onClick={() => selectProjectFile(df.fileId)}
+                      title={`${df.fileName} (${df.lineCount.toLocaleString()} 行)`}
+                    >
+                      <Database size={12} className="code-tree-icon data" />
+                      <span className="code-tree-label">{df.fileName}</span>
+                      <span className="code-tree-badge data">
+                        {df.kind === 'mem' ? 'MEM' : df.kind === 'hex' ? 'HEX' : 'DAT'}
+                      </span>
+                      <button
+                        type="button"
+                        className="code-tree-del"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteFile(df.fileId);
+                        }}
+                        title={`${df.fileName} を削除`}
+                        aria-label={`${df.fileName} を削除`}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {outputFiles.length > 0 && (
+              <div className="code-tree-section">
+                <div className="code-tree-heading">出力ファイル</div>
+                {outputFiles.map((of) => {
+                  const isActive = activeOutputFile?.name === of.name;
+                  return (
+                    <div
+                      key={of.name}
+                      className={`code-tree-row ${isActive ? 'active' : ''}`}
+                      style={{ paddingLeft: 10 }}
+                      onClick={() => setPreviewOutputName(of.name)}
+                      title={`${of.name} (${of.lineCount.toLocaleString()} 行 / ${formatByteSize(of.byteSize)})`}
+                    >
+                      <FileOutput size={12} className="code-tree-icon out" />
+                      <span className="code-tree-label">{of.name}</span>
+                      <span className="code-tree-badge out">
+                        {of.kind === 'vcd' ? 'VCD' : 'OUT'}
+                      </span>
+                      <button
+                        type="button"
+                        className="code-tree-del"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          downloadTextFile(of.name, of.content);
+                        }}
+                        title={`${of.name} をダウンロード`}
+                        aria-label={`${of.name} をダウンロード`}
+                      >
+                        <Download size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {moduleTree.orphans.length > 0 && (
               <div className="code-tree-section">
                 <div className="code-tree-heading">その他のモジュール</div>
@@ -554,7 +993,15 @@ export const CodePanel: React.FC<CodePanelProps> = ({
           </aside>
         )}
 
-        {files.length === 0 ? (
+        {activeOutputFile ? (
+          <VirtualizedTextView
+            fileName={activeOutputFile.name}
+            content={activeOutputFile.content}
+            readOnlyReason="シミュレーション出力ファイル"
+            onDownload={() => downloadTextFile(activeOutputFile.name, activeOutputFile.content)}
+            onBackToSource={() => setPreviewOutputName(null)}
+          />
+        ) : openFiles.length === 0 ? (
           <div className="empty-workspace">
             <div className="empty-workspace-card">
               <div className="empty-workspace-icon">
@@ -562,8 +1009,9 @@ export const CodePanel: React.FC<CodePanelProps> = ({
               </div>
               <h2 className="empty-workspace-title">開いている HDL タブがありません</h2>
               <p className="empty-workspace-desc">
-                新規 HDL ファイルを作成するか、ローカルの .sv / .v / .svh
-                ファイルを読み込んでシミュレーションを開始できます。
+                {files.length > 0
+                  ? '左のモジュール階層ツリーまたは下のファイル一覧からタブを再度開くか、新規 HDL ファイルを追加できます。'
+                  : '新規 HDL ファイルを作成するか、ローカルの .sv / .v / .svh ファイルを読み込んでシミュレーションを開始できます。'}
               </p>
               <div className="empty-workspace-actions">
                 <button type="button" className="pill-btn active-blue" onClick={onAddFile}>
@@ -578,11 +1026,34 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                   <Upload size={14} />
                   <span>HDL読込</span>
                 </button>
-                <button type="button" className="pill-btn" onClick={onCreateStarterTemplate}>
-                  <Sparkles size={14} />
-                  <span>テンプレート作成</span>
-                </button>
+                {files.length === 0 && (
+                  <button type="button" className="pill-btn" onClick={onCreateStarterTemplate}>
+                    <Sparkles size={14} />
+                    <span>テンプレート作成</span>
+                  </button>
+                )}
               </div>
+              {files.length > 0 && (
+                <div className="empty-workspace-samples">
+                  <div className="empty-workspace-sub">
+                    <FileCode2 size={12} />
+                    <span>プロジェクト内のファイルを再度開く ({files.length})</span>
+                  </div>
+                  <div className="empty-sample-chips">
+                    {files.map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        className="empty-sample-chip"
+                        onClick={() => selectProjectFile(f.id)}
+                      >
+                        <span className="empty-sample-dot" />
+                        <span>{f.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="empty-workspace-samples">
                 <div className="empty-workspace-sub">
                   <Layers size={12} />
@@ -604,6 +1075,13 @@ export const CodePanel: React.FC<CodePanelProps> = ({
               </div>
             </div>
           </div>
+        ) : isActiveFileHuge && activeFile ? (
+          <VirtualizedTextView
+            fileName={activeFile.name}
+            content={activeFile.content}
+            readOnlyReason="大容量ファイル高速表示"
+            onDownload={() => downloadTextFile(activeFile.name, activeFile.content)}
+          />
         ) : (
           <div className="code-editor-wrap">
             <div className="code-editor-inner">
@@ -639,7 +1117,15 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                   autoCapitalize="off"
                   autoCorrect="off"
                   onChange={(e) => {
-                    if (activeFile) onUpdateFileContent(activeFile.id, e.target.value);
+                    if (activeFile) {
+                      pushUndoSnapshot(
+                        activeFile.id,
+                        activeFile.content,
+                        e.target.selectionStart,
+                        e.target.selectionEnd,
+                      );
+                      onUpdateFileContent(activeFile.id, e.target.value);
+                    }
                   }}
                   onScroll={handleTextareaScroll}
                   onKeyDown={handleKeyDown}

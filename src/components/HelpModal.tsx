@@ -81,12 +81,22 @@ export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {
                 上部バーの時間ドロップダウンから <code>2µs</code>〜<code>1ms</code>{' '}
                 またはカスタム値を指定できます（長いテストベンチでも自動でイベント上限を拡張します）。
               </dd>
+              <dt>エディタショートカット（VS Code 互換）</dt>
+              <dd>
+                <kbd>Cmd/Ctrl</kbd>+<kbd>/</kbd> コメント切替、<kbd>Alt</kbd>+<kbd>↑/↓</kbd>{' '}
+                行移動、<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>↑/↓</kbd> 行複製、<kbd>Cmd/Ctrl</kbd>+
+                <kbd>Shift</kbd>+<kbd>K</kbd> 行削除、<kbd>Tab</kbd>/<kbd>Shift+Tab</kbd>{' '}
+                インデント増減、<kbd>Enter</kbd> 自動インデント、<kbd>Cmd/Ctrl</kbd>+<kbd>Z/Y</kbd>{' '}
+                元に戻す／やり直しに対応しています。
+              </dd>
               <dt>マルチファイル &amp; モジュール階層ツリー</dt>
               <dd>
-                タブ横の <strong>新規HDL</strong> / <strong>読込</strong> から <code>.sv</code> /{' '}
-                <code>.v</code> / <code>.svh</code> / <code>.hex</code> / <code>.mem</code>{' '}
-                を追加でき、左側の階層ツリーからモジュール・パッケージ間を即座に切り替えられます。ツリー行や最後の
-                1 タブから削除することも可能です。
+                タブ直後の <strong>新規HDL</strong> や右端の <strong>読込</strong> から{' '}
+                <code>.sv</code> / <code>.v</code> / <code>.svh</code> / <code>.hex</code> /{' '}
+                <code>.mem</code> を追加できます。タブはドラッグで並べ替え可能で、タブの{' '}
+                <code>×</code> はタブのみを閉じます（左ツリーに残ります）。シミュレーションの{' '}
+                <code>$fopen</code> / <code>$dumpfile</code>{' '}
+                出力はツリーの「出力ファイル」欄からプレビュー・保存できます。
               </dd>
               <dt>トップモジュール切替</dt>
               <dd>

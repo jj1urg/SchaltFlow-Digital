@@ -44,15 +44,52 @@ function formatCompactNumber(val: number): string {
   return String(rounded);
 }
 
+/**
+ * Parse a SystemVerilog time literal (e.g. "1ns", "10ns", "100ps", "1us", "1ms", "1fs", "1s")
+ * into nanoseconds. Returns null if invalid.
+ */
+export function parseTimescaleUnitNs(raw: string): number | null {
+  const m = raw.trim().match(/^(\d+(?:\.\d+)?)\s*(fs|ps|ns|us|µs|μs|ms|s)$/i);
+  if (!m) return null;
+  const val = Number.parseFloat(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = m[2].toLowerCase();
+  switch (unit) {
+    case 's':
+      return val * 1_000_000_000;
+    case 'ms':
+      return val * 1_000_000;
+    case 'us':
+    case 'µs':
+    case 'μs':
+      return val * 1_000;
+    case 'ns':
+      return val;
+    case 'ps':
+      return val / 1_000;
+    case 'fs':
+      return val / 1_000_000;
+    default:
+      return null;
+  }
+}
+
 export function formatSimTime(ns: number): string {
   if (!Number.isFinite(ns)) return '0 ns';
-  if (Math.abs(ns) >= 1_000_000) {
+  const abs = Math.abs(ns);
+  if (abs >= 1_000_000) {
     return `${formatCompactNumber(ns / 1_000_000)} ms`;
   }
-  if (Math.abs(ns) >= 1_000) {
+  if (abs >= 1_000) {
     return `${formatCompactNumber(ns / 1_000)} µs`;
   }
-  return `${Math.round(ns)} ns`;
+  if (abs > 0 && abs < 0.001) {
+    return `${formatCompactNumber(ns * 1_000_000)} fs`;
+  }
+  if (abs > 0 && abs < 1) {
+    return `${formatCompactNumber(ns * 1_000)} ps`;
+  }
+  return `${formatCompactNumber(ns)} ns`;
 }
 
 /**
