@@ -3,6 +3,8 @@ import {
   closeFileTab,
   createBlankDigitalProject,
   openFileTab,
+  renameFileInProject,
+  renameModuleInProject,
   reorderFileTabs,
   resolveOpenFileIds,
   shouldConfirmBeforeOpenCloudProject,
@@ -111,11 +113,38 @@ describe('SchaltFlow Digital — Batch B UX: 4096x waveform zoom, pinch zoom, vi
     expect(resolveOpenFileIds(reopened)).toEqual(['top']);
     expect(reopened.activeFileId).toBe('top');
 
-    // Reorder tabs
+    // Reorder tabs with explicit before/after insertion slot
     const bothOpen = openFileTab(reopened, 'tb_top');
     expect(resolveOpenFileIds(bothOpen)).toEqual(['top', 'tb_top']);
-    const reordered = reorderFileTabs(bothOpen, 'tb_top', 'top');
-    expect(resolveOpenFileIds(reordered)).toEqual(['tb_top', 'top']);
+    const reorderedBefore = reorderFileTabs(bothOpen, 'tb_top', 'top', 'before');
+    expect(resolveOpenFileIds(reorderedBefore)).toEqual(['tb_top', 'top']);
+    const reorderedAfter = reorderFileTabs(reorderedBefore, 'tb_top', 'top', 'after');
+    expect(resolveOpenFileIds(reorderedAfter)).toEqual(['top', 'tb_top']);
+  });
+
+  it('renames files from tabs/tree and renames module declarations from the hierarchy tree', () => {
+    const base = createBlankDigitalProject();
+    const renamedFile = renameFileInProject(base, 'top', 'counter.sv');
+    expect(renamedFile.files.find((f) => f.id === 'top')?.name).toBe('counter.sv');
+
+    // Empty or duplicate name is ignored safely
+    expect(renameFileInProject(renamedFile, 'top', '   ').files[0].name).toBe('counter.sv');
+    expect(renameFileInProject(renamedFile, 'top', 'tb_top.sv').files[0].name).toBe('counter.sv');
+
+    // Rename module `top` -> `counter_core` updates declaration and instantiation in tb_top
+    const renamedMod = renameModuleInProject(base, 'top', 'counter_core', 'top');
+    expect(renamedMod.renamed).toBe(true);
+    expect(renamedMod.project.files.find((f) => f.id === 'top')?.content).toContain(
+      'module counter_core',
+    );
+    expect(renamedMod.project.files.find((f) => f.id === 'tb_top')?.content).toContain(
+      'counter_core u_dut',
+    );
+
+    // Renaming topModule also updates project.topModule
+    const renamedTop = renameModuleInProject(base, 'tb_top', 'tb_counter', 'tb_top');
+    expect(renamedTop.renamed).toBe(true);
+    expect(renamedTop.project.topModule).toBe('tb_counter');
   });
 
   it('guards opening a recent cloud project whenever current work is unsynced or local-only', () => {

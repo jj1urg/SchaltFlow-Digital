@@ -12,6 +12,7 @@ import {
   FolderGit2,
   Layers,
   Package,
+  Pencil,
   Plus,
   Sparkles,
   Trash2,
@@ -364,7 +365,10 @@ interface CodePanelProps {
   onUpdateFileContent: (id: string, content: string) => void;
   onAddFile: () => void;
   onCloseTab: (id: string) => void;
-  onReorderTabs: (fromId: string, toId: string) => void;
+  onReorderTabs: (fromId: string, toId: string, position: 'before' | 'after') => void;
+  onRenameFile: (id: string, nextName: string) => void;
+  onRenameModule: (oldName: string, nextName: string, fileId?: string) => void;
+  onRenamePackage: (entry: DigitalPackageEntry, nextName: string) => void;
   onDeleteFile: (id: string) => void;
   onDeleteModule: (moduleName: string, fileId?: string) => void;
   onDeletePackage: (entry: DigitalPackageEntry) => void;
@@ -388,6 +392,9 @@ export const CodePanel: React.FC<CodePanelProps> = ({
   onAddFile,
   onCloseTab,
   onReorderTabs,
+  onRenameFile,
+  onRenameModule,
+  onRenamePackage,
   onDeleteFile,
   onDeleteModule,
   onDeletePackage,
@@ -408,9 +415,22 @@ export const CodePanel: React.FC<CodePanelProps> = ({
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
   const [previewOutputName, setPreviewOutputName] = useState<string | null>(null);
   const [dragTabId, setDragTabId] = useState<string | null>(null);
-  const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
+  const [dropHint, setDropHint] = useState<{
+    targetId: string;
+    position: 'before' | 'after';
+  } | null>(null);
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [editingTabName, setEditingTabName] = useState('');
+  const [editingTreeKey, setEditingTreeKey] = useState<string | null>(null);
+  const [editingTreeName, setEditingTreeName] = useState('');
   const undoStackRef = useRef<Map<string, { value: string; s: number; e: number }[]>>(new Map());
   const redoStackRef = useRef<Map<string, { value: string; s: number; e: number }[]>>(new Map());
+
+  const commitTabRename = (fileId: string) => {
+    const trimmed = editingTabName.trim();
+    setEditingTabId(null);
+    if (trimmed) onRenameFile(fileId, trimmed);
+  };
 
   const openFiles = useMemo(() => {
     const byId = new Map(files.map((f) => [f.id, f]));
@@ -491,16 +511,31 @@ export const CodePanel: React.FC<CodePanelProps> = ({
     const hasChildren = node.children.length > 0;
     const isCollapsed = collapsedKeys.has(node.key);
     const isActiveFile = Boolean(node.fileId && node.fileId === activeFile?.id);
+    const treeEditKey = `mod:${node.key}`;
+    const isRenaming = editingTreeKey === treeEditKey;
+
+    const commitModuleRename = () => {
+      const trimmed = editingTreeName.trim();
+      setEditingTreeKey(null);
+      if (trimmed && trimmed !== node.moduleName) {
+        onRenameModule(node.moduleName, trimmed, node.fileId);
+      }
+    };
 
     return (
       <div key={node.key} className="code-tree-branch">
         <div
-          className={`code-tree-row ${isActiveFile ? 'active' : ''}`}
+          className={`code-tree-row ${isActiveFile && !activeOutputFile ? 'active' : ''}`}
           style={{ paddingLeft: 8 + depth * 14 }}
           onClick={() => {
-            if (node.fileId) selectProjectFile(node.fileId);
+            if (!isRenaming && node.fileId) selectProjectFile(node.fileId);
           }}
-          title={`${node.moduleName}${node.fileName ? ` (${node.fileName})` : ''}`}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setEditingTreeKey(treeEditKey);
+            setEditingTreeName(node.moduleName);
+          }}
+          title={`${node.moduleName}${node.fileName ? ` (${node.fileName})` : ''}（ダブルクリックで名前変更）`}
         >
           <button
             type="button"
@@ -521,28 +556,60 @@ export const CodePanel: React.FC<CodePanelProps> = ({
             ) : null}
           </button>
           <Cpu size={12} className="code-tree-icon" />
-          <span className="code-tree-label">
-            {node.instanceName ? (
-              <>
-                <span className="code-tree-inst">{node.instanceName}:</span> {node.moduleName}
-              </>
-            ) : (
-              node.moduleName
-            )}
-          </span>
+          {isRenaming ? (
+            <input
+              className="code-tree-rename-input"
+              value={editingTreeName}
+              autoFocus
+              onFocus={(e) => e.currentTarget.select()}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => setEditingTreeName(e.target.value)}
+              onBlur={commitModuleRename}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === 'Enter') commitModuleRename();
+                else if (e.key === 'Escape') setEditingTreeKey(null);
+              }}
+            />
+          ) : (
+            <span className="code-tree-label">
+              {node.instanceName ? (
+                <>
+                  <span className="code-tree-inst">{node.instanceName}:</span> {node.moduleName}
+                </>
+              ) : (
+                node.moduleName
+              )}
+            </span>
+          )}
           {node.isTop && <span className="code-tree-badge top">TOP</span>}
-          {isOrphan && (
+          {isOrphan && !isRenaming && (
             <button
               type="button"
               className="code-tree-set-top"
               onClick={(e) => {
                 e.stopPropagation();
                 onChangeTopModule(node.moduleName);
-                if (node.fileId) onSelectFile(node.fileId);
+                if (node.fileId) selectProjectFile(node.fileId);
               }}
               title={`${node.moduleName} を Top モジュールに設定`}
             >
               TOP化
+            </button>
+          )}
+          {!isRenaming && (
+            <button
+              type="button"
+              className="code-tree-edit"
+              onClick={(e) => {
+                e.stopPropagation();
+                setEditingTreeKey(treeEditKey);
+                setEditingTreeName(node.moduleName);
+              }}
+              title={`モジュール ${node.moduleName} の名前を変更`}
+              aria-label={`モジュール ${node.moduleName} の名前を変更`}
+            >
+              <Pencil size={10} />
             </button>
           )}
           <button
@@ -781,21 +848,39 @@ export const CodePanel: React.FC<CodePanelProps> = ({
         </div>
       </div>
 
-      {/* File Tabs (draggable reorder + inline 新規HDL right after tabs, 読込 on right) */}
+      {/* File Tabs (draggable reorder with vertical insertion line + double-click rename + inline 新規HDL) */}
       <div className="code-tabs-bar">
         <div className="code-tabs" role="tablist">
           {openFiles.map((f) => {
             const active = f.id === activeFile?.id;
-            const isDragOver = dragOverTabId === f.id && dragTabId !== f.id;
+            const isEditing = editingTabId === f.id;
+            const isDragging = dragTabId === f.id;
+            const dropClass =
+              dropHint && dropHint.targetId === f.id && dragTabId !== f.id
+                ? dropHint.position === 'before'
+                  ? 'drop-before'
+                  : 'drop-after'
+                : '';
             return (
               <div
                 key={f.id}
                 role="tab"
                 aria-selected={active}
-                draggable
-                className={`code-tab ${active && !activeOutputFile ? 'active' : ''} ${dragTabId === f.id ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''}`}
-                onClick={() => selectProjectFile(f.id)}
+                draggable={!isEditing && openFiles.length > 1}
+                className={`code-tab ${active && !activeOutputFile ? 'active' : ''} ${isDragging ? 'dragging' : ''} ${dropClass}`}
+                onClick={() => {
+                  if (!isEditing) selectProjectFile(f.id);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  setEditingTabId(f.id);
+                  setEditingTabName(f.name);
+                }}
                 onDragStart={(e) => {
+                  if (isEditing) {
+                    e.preventDefault();
+                    return;
+                  }
                   setDragTabId(f.id);
                   e.dataTransfer.effectAllowed = 'move';
                   e.dataTransfer.setData('text/plain', f.id);
@@ -804,26 +889,56 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                   if (!dragTabId || dragTabId === f.id) return;
                   e.preventDefault();
                   e.dataTransfer.dropEffect = 'move';
-                  if (dragOverTabId !== f.id) setDragOverTabId(f.id);
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const position: 'before' | 'after' =
+                    e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+                  if (!dropHint || dropHint.targetId !== f.id || dropHint.position !== position) {
+                    setDropHint({ targetId: f.id, position });
+                  }
                 }}
                 onDragLeave={() => {
-                  if (dragOverTabId === f.id) setDragOverTabId(null);
+                  if (dropHint?.targetId === f.id) setDropHint(null);
                 }}
                 onDrop={(e) => {
                   e.preventDefault();
                   const fromId = dragTabId || e.dataTransfer.getData('text/plain');
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const position: 'before' | 'after' =
+                    e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
                   if (fromId && fromId !== f.id) {
-                    onReorderTabs(fromId, f.id);
+                    onReorderTabs(fromId, f.id, position);
                   }
                   setDragTabId(null);
-                  setDragOverTabId(null);
+                  setDropHint(null);
                 }}
                 onDragEnd={() => {
                   setDragTabId(null);
-                  setDragOverTabId(null);
+                  setDropHint(null);
                 }}
+                title={
+                  openFiles.length > 1
+                    ? `${f.name}（ダブルクリックで名前変更 / ドラッグで順番入替）`
+                    : `${f.name}（ダブルクリックで名前変更）`
+                }
               >
-                <span className="code-tab-name">{f.name}</span>
+                {isEditing ? (
+                  <input
+                    className="tab-rename-input"
+                    value={editingTabName}
+                    autoFocus
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setEditingTabName(e.target.value)}
+                    onBlur={() => commitTabRename(f.id)}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === 'Enter') commitTabRename(f.id);
+                      else if (e.key === 'Escape') setEditingTabId(null);
+                    }}
+                  />
+                ) : (
+                  <span className="code-tab-name">{f.name}</span>
+                )}
                 <button
                   type="button"
                   className="code-tab-del"
@@ -881,19 +996,67 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                 <div className="code-tree-heading">パッケージ / ヘッダ</div>
                 {moduleTree.packages.map((pkg) => {
                   const isActive = pkg.fileId === activeFile?.id;
+                  const treeEditKey = `pkg:${pkg.kind}:${pkg.name}`;
+                  const isRenaming = editingTreeKey === treeEditKey;
+                  const commitPkgRename = () => {
+                    const trimmed = editingTreeName.trim();
+                    setEditingTreeKey(null);
+                    if (trimmed && trimmed !== pkg.name) {
+                      onRenamePackage(pkg, trimmed);
+                    }
+                  };
                   return (
                     <div
                       key={`${pkg.kind}:${pkg.name}`}
                       className={`code-tree-row ${isActive && !activeOutputFile ? 'active' : ''}`}
                       style={{ paddingLeft: 10 }}
-                      onClick={() => selectProjectFile(pkg.fileId)}
-                      title={`${pkg.name} (${pkg.fileName})`}
+                      onClick={() => {
+                        if (!isRenaming) selectProjectFile(pkg.fileId);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setEditingTreeKey(treeEditKey);
+                        setEditingTreeName(pkg.name);
+                      }}
+                      title={`${pkg.name} (${pkg.fileName})（ダブルクリックで名前変更）`}
                     >
                       <Package size={12} className="code-tree-icon pkg" />
-                      <span className="code-tree-label">{pkg.name}</span>
+                      {isRenaming ? (
+                        <input
+                          className="code-tree-rename-input"
+                          value={editingTreeName}
+                          autoFocus
+                          onFocus={(e) => e.currentTarget.select()}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setEditingTreeName(e.target.value)}
+                          onBlur={commitPkgRename}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === 'Enter') commitPkgRename();
+                            else if (e.key === 'Escape') setEditingTreeKey(null);
+                          }}
+                        />
+                      ) : (
+                        <span className="code-tree-label">{pkg.name}</span>
+                      )}
                       <span className="code-tree-badge pkg">
                         {pkg.kind === 'package' ? 'PKG' : 'HDR'}
                       </span>
+                      {!isRenaming && (
+                        <button
+                          type="button"
+                          className="code-tree-edit"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingTreeKey(treeEditKey);
+                            setEditingTreeName(pkg.name);
+                          }}
+                          title={`${pkg.name} の名前を変更`}
+                          aria-label={`${pkg.name} の名前を変更`}
+                        >
+                          <Pencil size={10} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="code-tree-del"
@@ -917,19 +1080,67 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                 <div className="code-tree-heading">データファイル</div>
                 {moduleTree.dataFiles.map((df) => {
                   const isActive = df.fileId === activeFile?.id && !activeOutputFile;
+                  const treeEditKey = `data:${df.fileId}`;
+                  const isRenaming = editingTreeKey === treeEditKey;
+                  const commitDataRename = () => {
+                    const trimmed = editingTreeName.trim();
+                    setEditingTreeKey(null);
+                    if (trimmed && trimmed !== df.fileName) {
+                      onRenameFile(df.fileId, trimmed);
+                    }
+                  };
                   return (
                     <div
                       key={df.fileId}
                       className={`code-tree-row ${isActive ? 'active' : ''}`}
                       style={{ paddingLeft: 10 }}
-                      onClick={() => selectProjectFile(df.fileId)}
-                      title={`${df.fileName} (${df.lineCount.toLocaleString()} 行)`}
+                      onClick={() => {
+                        if (!isRenaming) selectProjectFile(df.fileId);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setEditingTreeKey(treeEditKey);
+                        setEditingTreeName(df.fileName);
+                      }}
+                      title={`${df.fileName} (${df.lineCount.toLocaleString()} 行)（ダブルクリックで名前変更）`}
                     >
                       <Database size={12} className="code-tree-icon data" />
-                      <span className="code-tree-label">{df.fileName}</span>
+                      {isRenaming ? (
+                        <input
+                          className="code-tree-rename-input"
+                          value={editingTreeName}
+                          autoFocus
+                          onFocus={(e) => e.currentTarget.select()}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setEditingTreeName(e.target.value)}
+                          onBlur={commitDataRename}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === 'Enter') commitDataRename();
+                            else if (e.key === 'Escape') setEditingTreeKey(null);
+                          }}
+                        />
+                      ) : (
+                        <span className="code-tree-label">{df.fileName}</span>
+                      )}
                       <span className="code-tree-badge data">
                         {df.kind === 'mem' ? 'MEM' : df.kind === 'hex' ? 'HEX' : 'DAT'}
                       </span>
+                      {!isRenaming && (
+                        <button
+                          type="button"
+                          className="code-tree-edit"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingTreeKey(treeEditKey);
+                            setEditingTreeName(df.fileName);
+                          }}
+                          title={`${df.fileName} の名前を変更`}
+                          aria-label={`${df.fileName} の名前を変更`}
+                        >
+                          <Pencil size={10} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="code-tree-del"

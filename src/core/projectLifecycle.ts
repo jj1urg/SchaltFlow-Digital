@@ -178,24 +178,186 @@ export function openFileTab(project: DigitalProject, fileId: string): DigitalPro
 }
 
 /**
- * Reorder open file tabs via drag-and-drop (moving `fromId` to the position of `toId`).
+ * Reorder open file tabs via drag-and-drop (moving `fromId` before/after `toId`).
  */
 export function reorderFileTabs(
   project: DigitalProject,
   fromId: string,
   toId: string,
+  position?: 'before' | 'after',
 ): DigitalProject {
   if (fromId === toId) return project;
   const openIds = resolveOpenFileIds(project);
   const fromIdx = openIds.indexOf(fromId);
   const toIdx = openIds.indexOf(toId);
   if (fromIdx === -1 || toIdx === -1) return project;
-  const nextOpen = [...openIds];
-  const [moved] = nextOpen.splice(fromIdx, 1);
-  nextOpen.splice(toIdx, 0, moved);
+  const nextOpen = openIds.filter((id) => id !== fromId);
+  const targetIdxAfterRemove = nextOpen.indexOf(toId);
+  if (targetIdxAfterRemove === -1) return project;
+  let insertIdx: number;
+  if (position === 'before') {
+    insertIdx = targetIdxAfterRemove;
+  } else if (position === 'after') {
+    insertIdx = targetIdxAfterRemove + 1;
+  } else {
+    insertIdx = toIdx;
+  }
+  nextOpen.splice(insertIdx, 0, fromId);
   return {
     ...project,
     openFileIds: nextOpen,
+  };
+}
+
+/**
+ * Rename a file in the project (rejects blank or duplicate file names).
+ */
+export function renameFileInProject(
+  project: DigitalProject,
+  fileId: string,
+  nextName: string,
+): DigitalProject {
+  const trimmed = nextName.trim();
+  if (!trimmed) return project;
+  const target = project.files.find((f) => f.id === fileId);
+  if (!target || target.name === trimmed) return project;
+  if (project.files.some((f) => f.id !== fileId && f.name === trimmed)) {
+    return project;
+  }
+  return {
+    ...project,
+    files: project.files.map((f) => (f.id === fileId ? { ...f, name: trimmed } : f)),
+  };
+}
+
+const VALID_SV_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function replaceOutsideCommentsAndStrings(
+  source: string,
+  re: RegExp,
+  replacer: (match: string, ...groups: string[]) => string,
+): string {
+  const masked = maskCommentsAndStrings(source);
+  const edits: { start: number; end: number; text: string }[] = [];
+  const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+  const scanner = new RegExp(re.source, flags);
+  let m: RegExpExecArray | null;
+  while ((m = scanner.exec(masked)) !== null) {
+    const origMatch = source.slice(m.index, m.index + m[0].length);
+    const groups = m.slice(1).map((g) => (g === undefined ? '' : g));
+    const replaced = replacer(origMatch, ...groups);
+    edits.push({ start: m.index, end: m.index + m[0].length, text: replaced });
+    if (m[0].length === 0) scanner.lastIndex++;
+  }
+  if (edits.length === 0) return source;
+  let out = '';
+  let cursor = 0;
+  for (const ed of edits) {
+    out += source.slice(cursor, ed.start) + ed.text;
+    cursor = ed.end;
+  }
+  out += source.slice(cursor);
+  return out;
+}
+
+/**
+ * Rename a module (or interface) declaration and its instantiations across all project files.
+ */
+export function renameModuleInProject(
+  project: DigitalProject,
+  oldName: string,
+  newName: string,
+  fileId?: string,
+): { project: DigitalProject; renamed: boolean } {
+  const next = newName.trim();
+  if (!next || next === oldName || !VALID_SV_IDENT_RE.test(next)) {
+    return { project, renamed: false };
+  }
+  const escOld = escapeRegExp(oldName);
+  const declRe = new RegExp(
+    `(\\b(?:module|interface)\\s+(?:(?:automatic|static)\\s+)?)${escOld}\\b`,
+    'g',
+  );
+  const endRe = new RegExp(`(\\b(?:endmodule|endinterface)\\s*:\\s*)${escOld}\\b`, 'g');
+  const instRe = new RegExp(
+    `(^|[;\\n][ \\t]*)${escOld}(\\s*(?:#\\s*\\(|[A-Za-z_]\\w*\\s*\\())`,
+    'g',
+  );
+
+  let foundDecl = false;
+  const nextFiles = project.files.map((f) => {
+    const masked = maskCommentsAndStrings(f.content);
+    const hasDecl = declRe.test(masked);
+    declRe.lastIndex = 0;
+    if (hasDecl && (!fileId || f.id === fileId)) {
+      foundDecl = true;
+    }
+    let updated = replaceOutsideCommentsAndStrings(f.content, declRe, (orig) =>
+      orig.replace(new RegExp(`${escOld}$`), next),
+    );
+    updated = replaceOutsideCommentsAndStrings(updated, endRe, (orig) =>
+      orig.replace(new RegExp(`${escOld}$`), next),
+    );
+    updated = replaceOutsideCommentsAndStrings(updated, instRe, (orig) => {
+      const leadM = orig.match(/^([;\n]?[ \t]*)/);
+      const lead = leadM ? leadM[1] : '';
+      return `${lead}${next}${orig.slice(lead.length + oldName.length)}`;
+    });
+    return updated === f.content ? f : { ...f, content: updated };
+  });
+
+  if (!foundDecl) {
+    return { project, renamed: false };
+  }
+
+  return {
+    project: {
+      ...project,
+      files: nextFiles,
+      topModule: project.topModule === oldName ? next : project.topModule,
+    },
+    renamed: true,
+  };
+}
+
+/**
+ * Rename a SystemVerilog package declaration and its `pkg::` / `import pkg::` references.
+ */
+export function renamePackageInProject(
+  project: DigitalProject,
+  oldName: string,
+  newName: string,
+): { project: DigitalProject; renamed: boolean } {
+  const next = newName.trim();
+  if (!next || next === oldName || !VALID_SV_IDENT_RE.test(next)) {
+    return { project, renamed: false };
+  }
+  const escOld = escapeRegExp(oldName);
+  const declRe = new RegExp(`(\\bpackage\\s+(?:(?:automatic|static)\\s+)?)${escOld}\\b`, 'g');
+  const endRe = new RegExp(`(\\bendpackage\\s*:\\s*)${escOld}\\b`, 'g');
+  const refRe = new RegExp(`\\b${escOld}(\\s*::)`, 'g');
+
+  let foundDecl = false;
+  const nextFiles = project.files.map((f) => {
+    const masked = maskCommentsAndStrings(f.content);
+    if (declRe.test(masked)) foundDecl = true;
+    declRe.lastIndex = 0;
+    let updated = replaceOutsideCommentsAndStrings(f.content, declRe, (orig) =>
+      orig.replace(new RegExp(`${escOld}$`), next),
+    );
+    updated = replaceOutsideCommentsAndStrings(updated, endRe, (orig) =>
+      orig.replace(new RegExp(`${escOld}$`), next),
+    );
+    updated = replaceOutsideCommentsAndStrings(updated, refRe, (orig) =>
+      orig.replace(new RegExp(`^${escOld}`), next),
+    );
+    return updated === f.content ? f : { ...f, content: updated };
+  });
+
+  if (!foundDecl) return { project, renamed: false };
+  return {
+    project: { ...project, files: nextFiles },
+    renamed: true,
   };
 }
 

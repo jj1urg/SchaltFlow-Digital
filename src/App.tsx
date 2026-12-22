@@ -18,6 +18,9 @@ import {
   removeFileFromProject,
   removeModuleFromProject,
   removePackageOrHeaderFromProject,
+  renameFileInProject,
+  renameModuleInProject,
+  renamePackageInProject,
   reorderFileTabs,
   resolveOpenFileIds,
   shouldConfirmBeforeLoadSample,
@@ -449,8 +452,39 @@ export const App: React.FC = () => {
     setProject((prev) => closeFileTab(prev, id));
   };
 
-  const handleReorderTabs = (fromId: string, toId: string) => {
-    setProject((prev) => reorderFileTabs(prev, fromId, toId));
+  const handleReorderTabs = (fromId: string, toId: string, position: 'before' | 'after') => {
+    setProject((prev) => reorderFileTabs(prev, fromId, toId, position));
+  };
+
+  const handleRenameFile = (id: string, nextName: string) => {
+    setIsPristineBlank(false);
+    setProject((prev) => renameFileInProject(prev, id, nextName));
+  };
+
+  const handleRenameModule = (oldName: string, nextName: string, fileId?: string) => {
+    const res = renameModuleInProject(project, oldName, nextName, fileId);
+    if (!res.renamed) {
+      notify(`モジュール名 "${nextName}" は無効または変更できません`);
+      return;
+    }
+    setIsPristineBlank(false);
+    setProject(res.project);
+    notify(`モジュール名を "${oldName}" → "${nextName}" に変更しました`);
+  };
+
+  const handleRenamePackage = (entry: DigitalPackageEntry, nextName: string) => {
+    if (entry.kind === 'header') {
+      handleRenameFile(entry.fileId, nextName);
+      return;
+    }
+    const res = renamePackageInProject(project, entry.name, nextName);
+    if (!res.renamed) {
+      notify(`パッケージ名 "${nextName}" は無効または変更できません`);
+      return;
+    }
+    setIsPristineBlank(false);
+    setProject(res.project);
+    notify(`パッケージ名を "${entry.name}" → "${nextName}" に変更しました`);
   };
 
   const handleDeleteFile = (id: string) => {
@@ -629,6 +663,9 @@ export const App: React.FC = () => {
       onAddFile={handleAddFile}
       onCloseTab={handleCloseTab}
       onReorderTabs={handleReorderTabs}
+      onRenameFile={handleRenameFile}
+      onRenameModule={handleRenameModule}
+      onRenamePackage={handleRenamePackage}
       onDeleteFile={handleDeleteFile}
       onDeleteModule={handleDeleteModule}
       onDeletePackage={handleDeletePackage}
