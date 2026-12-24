@@ -4,7 +4,7 @@ export interface SimTimePreset {
 }
 
 export const MIN_SIM_TIME_NS = 10;
-export const MAX_SIM_TIME_NS = 10_000_000; // 10 ms upper guardrail
+export const MAX_SIM_TIME_NS = 10_000_000_000; // 10 s upper guardrail
 export const DEFAULT_SIM_TIME_NS = 2_000;
 
 export const SIM_TIME_PRESETS: readonly SimTimePreset[] = [
@@ -14,16 +14,22 @@ export const SIM_TIME_PRESETS: readonly SimTimePreset[] = [
   { ns: 100_000, label: '100 µs' },
   { ns: 500_000, label: '500 µs' },
   { ns: 1_000_000, label: '1 ms' },
+  { ns: 5_000_000, label: '5 ms' },
+  { ns: 10_000_000, label: '10 ms' },
+  { ns: 50_000_000, label: '50 ms' },
+  { ns: 100_000_000, label: '100 ms' },
+  { ns: 500_000_000, label: '500 ms' },
+  { ns: 1_000_000_000, label: '1 s' },
 ];
 
 /**
- * Parse a user-entered simulation duration string (e.g. "2000", "50us", "100 µs", "1ms") into ns.
+ * Parse a user-entered simulation duration string (e.g. "2000", "50us", "100 µs", "1ms", "1s") into ns.
  * Returns null if the input cannot be parsed as a positive finite number.
  */
 export function parseSimTimeInput(raw: string): number | null {
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return null;
-  const m = trimmed.match(/^([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|μs|ms)?$/);
+  const m = trimmed.match(/^([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|μs|ms|s)?$/);
   if (!m) return null;
   const num = Number.parseFloat(m[1]);
   if (!Number.isFinite(num) || num <= 0) return null;
@@ -33,6 +39,8 @@ export function parseSimTimeInput(raw: string): number | null {
     ns = num * 1_000;
   } else if (unit === 'ms') {
     ns = num * 1_000_000;
+  } else if (unit === 's') {
+    ns = num * 1_000_000_000;
   }
   const rounded = Math.round(ns);
   if (rounded <= 0) return null;
@@ -77,6 +85,9 @@ export function parseTimescaleUnitNs(raw: string): number | null {
 export function formatSimTime(ns: number): string {
   if (!Number.isFinite(ns)) return '0 ns';
   const abs = Math.abs(ns);
+  if (abs >= 1_000_000_000) {
+    return `${formatCompactNumber(ns / 1_000_000_000)} s`;
+  }
   if (abs >= 1_000_000) {
     return `${formatCompactNumber(ns / 1_000_000)} ms`;
   }

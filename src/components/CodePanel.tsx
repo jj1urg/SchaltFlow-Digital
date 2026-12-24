@@ -423,6 +423,31 @@ export const CodePanel: React.FC<CodePanelProps> = ({
   const [editingTabName, setEditingTabName] = useState('');
   const [editingTreeKey, setEditingTreeKey] = useState<string | null>(null);
   const [editingTreeName, setEditingTreeName] = useState('');
+  const [indentWidth, setIndentWidth] = useState<2 | 4 | 8>(() => {
+    try {
+      const saved = Number(localStorage.getItem('schaltflow-digital:indentWidth'));
+      if (saved === 2 || saved === 4 || saved === 8) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 2;
+  });
+  const [indentUseTabs, setIndentUseTabs] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('schaltflow-digital:indentUseTabs') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('schaltflow-digital:indentWidth', String(indentWidth));
+      localStorage.setItem('schaltflow-digital:indentUseTabs', indentUseTabs ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [indentWidth, indentUseTabs]);
   const undoStackRef = useRef<Map<string, { value: string; s: number; e: number }[]>>(new Map());
   const redoStackRef = useRef<Map<string, { value: string; s: number; e: number }[]>>(new Map());
 
@@ -723,7 +748,10 @@ export const CodePanel: React.FC<CodePanelProps> = ({
       e.preventDefault();
       applyEditorResult(
         el,
-        indentSelection(activeFile.content, el.selectionStart, el.selectionEnd, e.shiftKey),
+        indentSelection(activeFile.content, el.selectionStart, el.selectionEnd, e.shiftKey, {
+          width: indentWidth,
+          useTabs: indentUseTabs,
+        }),
       );
       return;
     }
@@ -733,7 +761,10 @@ export const CodePanel: React.FC<CodePanelProps> = ({
       e.preventDefault();
       applyEditorResult(
         el,
-        insertAutoIndentedNewline(activeFile.content, el.selectionStart, el.selectionEnd),
+        insertAutoIndentedNewline(activeFile.content, el.selectionStart, el.selectionEnd, {
+          width: indentWidth,
+          useTabs: indentUseTabs,
+        }),
       );
       return;
     }
@@ -814,6 +845,36 @@ export const CodePanel: React.FC<CodePanelProps> = ({
           <span>SystemVerilog / Verilog</span>
         </div>
         <div className="code-panel-controls">
+          <label
+            className="mini-select"
+            data-tooltip="タブ(\\t)表示幅・インデント幅"
+            data-tooltip-align="right"
+          >
+            <span>Tab</span>
+            <select
+              value={indentWidth}
+              onChange={(e) => setIndentWidth(Number(e.target.value) as 2 | 4 | 8)}
+              aria-label="インデント幅"
+            >
+              <option value={2}>2</option>
+              <option value={4}>4</option>
+              <option value={8}>8</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            className={`indent-mode-btn ${indentUseTabs ? 'active' : ''}`}
+            onClick={() => setIndentUseTabs((v) => !v)}
+            data-tooltip={
+              indentUseTabs
+                ? 'Tabキーでタブ文字(\\t)を挿入（クリックでスペース挿入へ切替）'
+                : 'Tabキーでスペースを挿入（クリックでタブ文字 \\t 挿入へ切替）'
+            }
+            data-tooltip-align="right"
+            aria-label="インデント文字切替"
+          >
+            {indentUseTabs ? '\\t' : 'SP'}
+          </button>
           <label
             className="mini-select"
             data-tooltip="シミュレーションのトップモジュール"
@@ -1309,7 +1370,10 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                   );
                 })}
               </div>
-              <div className="code-editor-stage">
+              <div
+                className="code-editor-stage"
+                style={{ ['--editor-tab-size' as string]: indentWidth }}
+              >
                 <pre className="code-highlight-layer" aria-hidden="true">
                   {highlightedLines.map((nodes, idx) => {
                     const ln = idx + 1;

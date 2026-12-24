@@ -127,6 +127,8 @@ export interface FuncArgAst {
   typeName?: string;
   signed: boolean;
   range?: RangeAst;
+  /** Bit width implied by primitive keyword when no explicit range is present (e.g. logic=1, int=32). */
+  defaultWidth?: number;
 }
 
 export interface FunctionAst {

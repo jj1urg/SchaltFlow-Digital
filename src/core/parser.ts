@@ -1320,6 +1320,14 @@ class SvParser {
     return [];
   }
 
+  private primitiveDefaultWidth(keyword: string): number {
+    if (keyword === 'int' || keyword === 'integer') return 32;
+    if (keyword === 'shortint') return 16;
+    if (keyword === 'longint') return 64;
+    if (keyword === 'byte') return 8;
+    return 1;
+  }
+
   private parseFuncTaskArgList(): FuncArgAst[] {
     const args: FuncArgAst[] = [];
     this.expect('(', 'arg list');
@@ -1331,9 +1339,13 @@ class SvParser {
       let typeName: string | undefined;
       let signed = false;
       let range: RangeAst | undefined;
+      let defaultWidth: number | undefined;
       if (PRIMITIVE_TYPES.has(this.peek().value)) {
         const k = this.next().value;
-        if (k === 'int' || k === 'integer') signed = true;
+        if (k === 'int' || k === 'integer' || k === 'shortint' || k === 'longint' || k === 'byte') {
+          signed = true;
+        }
+        defaultWidth = this.primitiveDefaultWidth(k);
       } else if (this.knownTypedefs.has(this.peek().value)) {
         typeName = this.next().value;
       }
@@ -1341,7 +1353,7 @@ class SvParser {
       else if (this.match('unsigned')) signed = false;
       if (this.peek().value === '[') range = this.parseRange();
       const name = this.next().value;
-      args.push({ name, direction: lastDir, typeName, signed, range });
+      args.push({ name, direction: lastDir, typeName, signed, range, defaultWidth });
       if (!this.match(',')) break;
     }
     this.expect(')', 'arg list');
@@ -1442,9 +1454,19 @@ class SvParser {
         let typeName: string | undefined;
         let signed = false;
         let range: RangeAst | undefined;
+        let defaultWidth: number | undefined;
         if (PRIMITIVE_TYPES.has(this.peek().value)) {
           const k = this.next().value;
-          if (k === 'int' || k === 'integer') signed = true;
+          if (
+            k === 'int' ||
+            k === 'integer' ||
+            k === 'shortint' ||
+            k === 'longint' ||
+            k === 'byte'
+          ) {
+            signed = true;
+          }
+          defaultWidth = this.primitiveDefaultWidth(k);
         } else if (this.knownTypedefs.has(this.peek().value)) {
           typeName = this.next().value;
         }
@@ -1453,7 +1475,7 @@ class SvParser {
         if (this.peek().value === '[') range = this.parseRange();
         while (this.peek().type !== 'eof' && this.peek().value !== ';') {
           const argName = this.next().value;
-          args.push({ name: argName, direction: dir, typeName, signed, range });
+          args.push({ name: argName, direction: dir, typeName, signed, range, defaultWidth });
           if (!this.match(',')) break;
         }
         this.expect(';', 'task arg');
@@ -1946,7 +1968,7 @@ class SvParser {
       return { kind: 'empty' };
     }
 
-    // User task/function call statement: `send_val(8'd10);`
+    // User task/function call statement: `send_val(8'd10);` or bare zero-arg `pulse_clk;`
     if (tok.type === 'id' && this.peek(1).value === '(') {
       const name = this.next().value;
       this.next(); // '('
@@ -1958,6 +1980,11 @@ class SvParser {
       this.expect(')', name);
       this.expect(';', name);
       return { kind: 'call', name, args };
+    }
+    if (tok.type === 'id' && this.peek(1).value === ';') {
+      const name = this.next().value;
+      this.next(); // ';'
+      return { kind: 'call', name, args: [] };
     }
 
     // Assignment statement

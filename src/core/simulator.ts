@@ -1274,12 +1274,26 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
                       (vecToInt(evalExpr(argDef.range.lsb, instPath, procId)) ?? 0),
                   ) + 1,
                 )
-              : 32;
+              : (argDef.defaultWidth ?? 32);
             const val = stmt.args[idx]
               ? evalExpr(stmt.args[idx], instPath, procId)
               : vecZero(argW, argDef.signed);
             frame.set(argDef.name, resizeVec(val, argW, argDef.signed));
           });
+          for (const ld of tk.localDecls) {
+            const lw = ld.range
+              ? Math.max(
+                  1,
+                  Math.abs(
+                    (vecToInt(evalExpr(ld.range.msb, instPath, procId)) ?? 0) -
+                      (vecToInt(evalExpr(ld.range.lsb, instPath, procId)) ?? 0),
+                  ) + 1,
+                )
+              : ld.kind === 'int'
+                ? 32
+                : 1;
+            frame.set(ld.name, vecZero(lw, ld.signed));
+          }
           pushLocalFrame(procId, frame);
           execStmtSync(tk.body, instPath, procId);
           const outFrame = popLocalFrame(procId);
@@ -1541,7 +1555,7 @@ export function runSimulation(files: HdlSourceFile[], options: SimOptions = {}):
                       (vecToInt(evalExpr(argDef.range.lsb, instPath, procId)) ?? 0),
                   ) + 1,
                 )
-              : 32;
+              : (argDef.defaultWidth ?? 32);
             const val = stmt.args[idx]
               ? evalExpr(stmt.args[idx], instPath, procId)
               : vecZero(argW, argDef.signed);

@@ -10,6 +10,21 @@ export interface EditorEditResult {
   clipboardText?: string;
 }
 
+export interface EditorIndentOptions {
+  /** Number of spaces per indent level (default 2). Also governs visual tab size. */
+  width?: number;
+  /** Insert literal `\t` characters instead of spaces (default false). */
+  useTabs?: boolean;
+}
+
+function resolveIndentUnit(options?: EditorIndentOptions): { unit: string; width: number } {
+  const width = Math.max(1, Math.min(8, Math.round(options?.width ?? 2)));
+  return {
+    unit: options?.useTabs ? '\t' : ' '.repeat(width),
+    width,
+  };
+}
+
 /** Find line-aligned bounds covering `[selStart, selEnd]` in `text` (0-based line indices). */
 function getSelectedLineRange(
   text: string,
@@ -199,19 +214,22 @@ export function toggleLineComment(
   };
 }
 
-/** Indent (`Tab`) or outdent (`Shift+Tab`) by 2 spaces across single cursor or multi-line selection. */
+/** Indent (`Tab`) or outdent (`Shift+Tab`) using configurable spaces or `\t` across cursor or multi-line selection. */
 export function indentSelection(
   text: string,
   selStart: number,
   selEnd: number,
   outdent: boolean,
+  options?: EditorIndentOptions,
 ): EditorEditResult {
+  const { unit, width } = resolveIndentUnit(options);
   const { lines, startLine, endLine, lineStarts } = getSelectedLineRange(text, selStart, selEnd);
 
-  // Plain Tab with empty selection inserts 2 spaces at cursor
+  // Plain Tab with empty selection inserts indent unit at cursor
   if (!outdent && selStart === selEnd) {
-    const value = `${text.slice(0, selStart)}  ${text.slice(selEnd)}`;
-    return { value, selectionStart: selStart + 2, selectionEnd: selStart + 2 };
+    const value = `${text.slice(0, selStart)}${unit}${text.slice(selEnd)}`;
+    const nextPos = selStart + unit.length;
+    return { value, selectionStart: nextPos, selectionEnd: nextPos };
   }
 
   const nextLines = lines.slice();
@@ -221,16 +239,23 @@ export function indentSelection(
   for (let i = startLine; i <= endLine; i++) {
     const ln = nextLines[i];
     if (outdent) {
-      const remove = ln.startsWith('  ') ? 2 : ln.startsWith('\t') || ln.startsWith(' ') ? 1 : 0;
+      let remove = 0;
+      if (ln.startsWith('\t')) {
+        remove = 1;
+      } else {
+        while (remove < width && remove < ln.length && ln[remove] === ' ') {
+          remove++;
+        }
+      }
       if (remove > 0) {
         nextLines[i] = ln.slice(remove);
         if (i === startLine) firstDelta = -remove;
         totalDelta -= remove;
       }
     } else {
-      nextLines[i] = `  ${ln}`;
-      if (i === startLine) firstDelta = 2;
-      totalDelta += 2;
+      nextLines[i] = `${unit}${ln}`;
+      if (i === startLine) firstDelta = unit.length;
+      totalDelta += unit.length;
     }
   }
 
@@ -244,12 +269,14 @@ export function indentSelection(
   };
 }
 
-/** Smart Enter: preserves current line indentation and increases indent after `begin`, `module ...(`, `case (...)`. */
+/** Smart Enter: preserves current line indentation and increases indent after `begin`, `module ...(`, `case (...)`, `task`, `function`. */
 export function insertAutoIndentedNewline(
   text: string,
   selStart: number,
   selEnd: number,
+  options?: EditorIndentOptions,
 ): EditorEditResult {
+  const { unit } = resolveIndentUnit(options);
   const lineStart = text.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
   const beforeCursor = text.slice(lineStart, selStart);
   const indentMatch = beforeCursor.match(/^([ \t]*)/);
@@ -260,7 +287,7 @@ export function insertAutoIndentedNewline(
     /\b(?:begin|case|casex|casez|generate)\b\s*(?:\([^)]*\))?\s*$/.test(trimmed) ||
     /\bmodule\s+\w+[\s\S]*\(\s*$/.test(trimmed)
   ) {
-    indent += '  ';
+    indent += unit;
   }
 
   const insertion = `\n${indent}`;
