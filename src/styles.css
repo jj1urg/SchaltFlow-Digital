@@ -1168,9 +1168,147 @@ body,
   padding: 6px 10px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-height: 92px;
+  gap: 6px;
+  max-height: 185px;
   overflow-y: auto;
+}
+
+.diag-card {
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-left: 3px solid #f87171;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.72);
+  padding: 6px 8px;
+  cursor: pointer;
+  transition:
+    background 0.12s,
+    border-color 0.12s;
+}
+
+.diag-card.warning {
+  border-left-color: #fbbf24;
+}
+
+.diag-card.info {
+  border-left-color: #38bdf8;
+}
+
+.diag-card:hover {
+  background: rgba(30, 41, 59, 0.85);
+  border-color: rgba(148, 163, 184, 0.32);
+}
+
+.diag-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.diag-card.error .diag-card-head svg {
+  color: #f87171;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.diag-card.warning .diag-card-head svg {
+  color: #fbbf24;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.diag-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.diag-code.error {
+  color: #f87171;
+}
+
+.diag-code.warning {
+  color: #fbbf24;
+}
+
+.diag-code.info {
+  color: #38bdf8;
+}
+
+.diag-msg {
+  color: #e2e8f0;
+  font-weight: 500;
+}
+
+.diag-loc {
+  margin-top: 2px;
+  padding-left: 19px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.diag-arrow {
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+.diag-snippet {
+  margin: 4px 0 0 19px;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: rgba(2, 6, 23, 0.72);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-x: auto;
+  tab-size: 2;
+}
+
+.diag-snip-gutter {
+  color: #38bdf8;
+  user-select: none;
+}
+
+.diag-snip-code {
+  color: #e2e8f0;
+}
+
+.diag-snip-caret.error {
+  color: #f87171;
+  font-weight: 700;
+}
+
+.diag-snip-caret.warning {
+  color: #fbbf24;
+  font-weight: 700;
+}
+
+.diag-snip-caret.info {
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+.diag-help {
+  margin-top: 4px;
+  padding-left: 19px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #cbd5e1;
+}
+
+.diag-help-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  color: #34d399;
+}
+
+.diag-more {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: right;
+  padding-right: 4px;
 }
 
 .diag-item {

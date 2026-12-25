@@ -42,6 +42,11 @@ export interface Diagnostic {
   message: string;
   file?: string;
   line?: number;
+  column?: number;
+  length?: number;
+  code?: string;
+  caretLabel?: string;
+  help?: string;
 }
 
 // --- 4-state Logic Vector ---
@@ -107,6 +112,7 @@ export interface PortAst {
   signed: boolean;
   range?: RangeAst;
   packedRanges?: RangeAst[];
+  line?: number;
 }
 
 export interface DeclAst {
@@ -119,6 +125,7 @@ export interface DeclAst {
   arrayRange?: RangeAst;
   arrayRanges?: RangeAst[];
   initExpr?: ExprAst;
+  line?: number;
 }
 
 export interface FuncArgAst {
@@ -233,6 +240,8 @@ export type GenerateItemAst =
 
 export interface ModuleAst {
   name: string;
+  file?: string;
+  line?: number;
   imports: string[];
   params: ParamAst[];
   ports: PortAst[];
@@ -274,7 +283,7 @@ export type LValueAst =
 
 export type StmtAst =
   | { kind: 'empty' }
-  | { kind: 'block'; name?: string; stmts: StmtAst[] }
+  | { kind: 'block'; name?: string; stmts: StmtAst[]; localNames?: string[] }
   | { kind: 'assign'; blocking: boolean; lhs: LValueAst; rhs: ExprAst; delay?: ExprAst }
   | { kind: 'delay'; delay: ExprAst; stmt?: StmtAst }
   | { kind: 'event'; triggers: SensitivityItem[]; stmt?: StmtAst }

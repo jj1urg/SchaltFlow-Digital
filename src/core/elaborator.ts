@@ -1,3 +1,4 @@
+import { findClosestMatch } from './diagnostics';
 import { parseSvLiteral, resizeVec, vecBinaryOp, vecFromInt, vecToInt, vecUnaryOp } from './logic4';
 import type {
   AssignAst,
@@ -134,6 +135,49 @@ export function exprToLabel(expr: ExprAst): string {
             : `[${exprToLabel(it.lo)}:${exprToLabel(it.hi)}]`,
         )
         .join(', ')}}`;
+  }
+}
+
+function collectStmtLocalNames(stmt: StmtAst, out: Set<string>): void {
+  switch (stmt.kind) {
+    case 'block':
+      if (stmt.name) out.add(stmt.name);
+      if (stmt.localNames) {
+        for (const n of stmt.localNames) out.add(n);
+      }
+      for (const s of stmt.stmts) collectStmtLocalNames(s, out);
+      break;
+    case 'if':
+    case 'assert':
+      if (stmt.thenBranch) collectStmtLocalNames(stmt.thenBranch, out);
+      if (stmt.elseBranch) collectStmtLocalNames(stmt.elseBranch, out);
+      break;
+    case 'case':
+      for (const arm of stmt.arms) collectStmtLocalNames(arm.stmt, out);
+      if (stmt.defaultStmt) collectStmtLocalNames(stmt.defaultStmt, out);
+      break;
+    case 'delay':
+    case 'event':
+    case 'wait':
+      if (stmt.stmt) collectStmtLocalNames(stmt.stmt, out);
+      break;
+    case 'forever':
+    case 'repeat':
+    case 'while':
+    case 'do_while':
+      collectStmtLocalNames(stmt.body, out);
+      break;
+    case 'for':
+      if (stmt.init && stmt.init.kind === 'assign' && stmt.init.lhs.kind === 'id') {
+        out.add(stmt.init.lhs.name);
+      }
+      collectStmtLocalNames(stmt.body, out);
+      break;
+    case 'fork':
+      for (const s of stmt.stmts) collectStmtLocalNames(s, out);
+      break;
+    default:
+      break;
   }
 }
 
@@ -878,6 +922,7 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
   const interfaceMembersByInst = new Map<string, string[]>();
   const interfacePortTargets = new Map<string, string>();
   const fsms: FsmGraph[] = [];
+  const validatedModules = new Set<string>();
 
   if (!topModule || !parsed.modules[topModule]) {
     diagnostics.push({
@@ -1048,9 +1093,14 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
   ): HierarchyInstance | null => {
     const mod = parsed.modules[modName];
     if (!mod) {
+      const suggestion = findClosestMatch(modName, Object.keys(parsed.modules));
       diagnostics.push({
         severity: 'error',
+        code: 'E0104',
         message: `モジュール '${modName}' の定義が見つかりません (${instPath})。`,
+        help: suggestion
+          ? `もしかしてモジュール '${suggestion}' の入力ミスですか？`
+          : '対象のモジュール定義を含むファイルがプロジェクトに追加されているか確認してください。',
       });
       return null;
     }
@@ -1505,9 +1555,49 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
       const childMod = parsed.modules[childAst.moduleName];
       const childPath = `${instPath}.${childAst.instanceName}`;
 
+      if (!childMod && !validatedModules.has(`${modName}:inst:${childAst.instanceName}`)) {
+        const suggestion = findClosestMatch(childAst.moduleName, [
+          ...Object.keys(parsed.modules),
+          ...Object.keys(parsed.interfaces ?? {}),
+        ]);
+        diagnostics.push({
+          severity: 'error',
+          code: 'E0104',
+          file: mod.file,
+          line: childAst.line,
+          caretLabel: `未定義のモジュール '${childAst.moduleName}'`,
+          message: `サブモジュール '${childAst.moduleName}' (${childAst.instanceName}) の定義が見つかりません。`,
+          help: suggestion
+            ? `もしかして '${suggestion}' の入力ミスですか？`
+            : 'このモジュールを定義する .sv / .v ファイルをプロジェクトへ追加してください。',
+        });
+        continue;
+      }
+
       // Resolve parameter overrides & pre-bind interface port aliases BEFORE elaborating child body
       const childParamOverrides: Record<string, number> = {};
       if (childMod) {
+        // Validate named port connections exist on the child module
+        if (!validatedModules.has(modName)) {
+          const validPortNames = childMod.ports.map((p) => p.name);
+          const validPortSet = new Set(validPortNames);
+          for (const conn of childAst.portConns) {
+            if (conn.portName && !validPortSet.has(conn.portName)) {
+              const suggestion = findClosestMatch(conn.portName, validPortNames);
+              diagnostics.push({
+                severity: 'error',
+                code: 'E0105',
+                file: mod.file,
+                line: childAst.line,
+                caretLabel: `存在しないポート '.${conn.portName}'`,
+                message: `モジュール '${childAst.moduleName}' にポート '${conn.portName}' は存在しません (${childAst.instanceName})。`,
+                help: suggestion
+                  ? `もしかして '.${suggestion}' ですか？（利用可能なポート: ${validPortNames.join(', ') || 'なし'}）`
+                  : `利用可能なポート: ${validPortNames.join(', ') || 'なし'}`,
+              });
+            }
+          }
+        }
         const nonLocalParams = childMod.params.filter((p) => !p.isLocal);
         childAst.paramOverrides.forEach((ov, idx) => {
           const pName = ov.paramName ?? nonLocalParams[idx]?.name;
@@ -1603,6 +1693,187 @@ export function elaborateDesign(parsed: ParsedDesign, requestedTop?: string): El
           }
         }
       });
+    }
+
+    // Strict per-module semantic validation (runs once per module definition)
+    if (!validatedModules.has(modName)) {
+      validatedModules.add(modName);
+      const knownTypeNames = [...Object.keys(typedefs), ...Object.keys(parsed.interfaces ?? {})];
+
+      // 1. Duplicate ports & duplicate signal declarations (allowing Verilog-2001 port + reg/wire redecl once)
+      const seenPortNames = new Set<string>();
+      for (const p of mod.ports) {
+        if (seenPortNames.has(p.name)) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'E0102',
+            file: mod.file,
+            line: p.line ?? mod.line,
+            caretLabel: 'ポート名が重複しています',
+            message: `モジュール '${modName}' でポート '${p.name}' が重複宣言されています。`,
+            help: 'ポート名が一意になるように修正してください。',
+          });
+        }
+        seenPortNames.add(p.name);
+        if (p.typeName && !typedefs[p.typeName] && !parsed.interfaces?.[p.typeName]) {
+          const sug = findClosestMatch(p.typeName, knownTypeNames);
+          diagnostics.push({
+            severity: 'error',
+            code: 'E0103',
+            file: mod.file,
+            line: p.line ?? mod.line,
+            caretLabel: `未定義の型 '${p.typeName}'`,
+            message: `ポート '${p.name}' に未定義の型 '${p.typeName}' が指定されています。`,
+            help: sug
+              ? `もしかして '${sug}' ですか？`
+              : "標準型 ('logic', 'wire', 'reg', 'int') を使用するか、typedef / package import を追加してください。",
+          });
+        }
+      }
+
+      const seenDeclNames = new Set<string>();
+      for (const d of mod.decls) {
+        if (seenDeclNames.has(d.name)) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'E0102',
+            file: mod.file,
+            line: d.line ?? mod.line,
+            caretLabel: '信号名が重複しています',
+            message: `モジュール '${modName}' で信号 '${d.name}' が重複宣言されています。`,
+            help: '重複している宣言を削除するか、別名に変更してください。',
+          });
+        }
+        seenDeclNames.add(d.name);
+        if (d.typeName && !typedefs[d.typeName] && !parsed.interfaces?.[d.typeName]) {
+          const sug = findClosestMatch(d.typeName, knownTypeNames);
+          diagnostics.push({
+            severity: 'error',
+            code: 'E0103',
+            file: mod.file,
+            line: d.line ?? mod.line,
+            caretLabel: `未定義の型 '${d.typeName}'`,
+            message: `変数 '${d.name}' に未定義の型 '${d.typeName}' が指定されています。`,
+            help: sug
+              ? `もしかして '${sug}' ですか？`
+              : "標準型 ('logic', 'reg', 'wire', 'int') を使用するか、typedef / package import を確認してください。",
+          });
+        }
+      }
+
+      // 2. Build full declared identifier scope for this module
+      const declaredScope = new Set<string>([modName]);
+      const inputPortNames = new Set<string>();
+      const constParamNames = new Set<string>();
+      for (const p of mod.ports) {
+        declaredScope.add(p.name);
+        if (p.direction === 'input') inputPortNames.add(p.name);
+      }
+      for (const d of allDecls) declaredScope.add(d.name);
+      for (const p of mod.params) {
+        declaredScope.add(p.name);
+        constParamNames.add(p.name);
+      }
+      for (const k of Object.keys(consts)) declaredScope.add(k);
+      for (const k of Object.keys(constArrays)) declaredScope.add(k);
+      for (const k of Object.keys(funcs)) declaredScope.add(k);
+      for (const k of Object.keys(tasks)) declaredScope.add(k);
+      for (const inst of allInstances) declaredScope.add(inst.instanceName);
+      for (const pkgName of Object.keys(parsed.packages)) declaredScope.add(pkgName);
+      for (const td of Object.values(typedefs)) {
+        declaredScope.add(td.name);
+        if (td.kind === 'enum') {
+          for (const m of td.members) declaredScope.add(m.name);
+        }
+      }
+
+      const reportedUndef = new Set<string>();
+      const checkIdentifier = (rawId: string, line?: number, localScope?: Set<string>) => {
+        if (!rawId) return;
+        const root = rawId.includes('::')
+          ? rawId.split('::')[0]
+          : rawId.includes('.')
+            ? rawId.split('.')[0]
+            : rawId;
+        if (declaredScope.has(root) || declaredScope.has(rawId)) return;
+        if (localScope && (localScope.has(root) || localScope.has(rawId))) return;
+        const dedupKey = `${root}:${line ?? 0}`;
+        if (reportedUndef.has(dedupKey)) return;
+        reportedUndef.add(dedupKey);
+        const sug = findClosestMatch(root, declaredScope);
+        diagnostics.push({
+          severity: 'error',
+          code: 'E0107',
+          file: mod.file,
+          line: line ?? mod.line,
+          caretLabel: `未宣言の識別子 '${root}'`,
+          message: `未宣言の信号または識別子 '${root}' が参照されています (${modName})。`,
+          help: sug
+            ? `もしかして '${sug}' の入力ミスですか？`
+            : `モジュール '${modName}' 内で 'logic ${root};' のように宣言してください。`,
+        });
+      };
+
+      const checkWriteTarget = (rawId: string, line?: number, localScope?: Set<string>) => {
+        const root = rawId.includes('.') ? rawId.split('.')[0] : rawId;
+        if (localScope?.has(root)) return;
+        if (inputPortNames.has(root)) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'E0106',
+            file: mod.file,
+            line: line ?? mod.line,
+            caretLabel: `input ポート '${root}' への書き込み`,
+            message: `input ポート '${root}' へは代入できません (${modName})。`,
+            help: `外部から駆動される input ポートは読み取り専用です。出力する場合は 'output' または 'inout' に変更してください。`,
+          });
+        } else if (constParamNames.has(root)) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'E0106',
+            file: mod.file,
+            line: line ?? mod.line,
+            caretLabel: `定数パラメータ '${root}' への書き込み`,
+            message: `parameter / localparam '${root}' へは代入できません (${modName})。`,
+            help: '値を変更したい場合は parameter ではなく logic / reg 変数として宣言してください。',
+          });
+        } else {
+          checkIdentifier(rawId, line, localScope);
+        }
+      };
+
+      // Check continuous assigns
+      for (const a of allAssigns) {
+        const reads = new Set<string>();
+        const writes = new Set<string>();
+        collectLValueTargets(a.lhs, writes, reads);
+        collectExprIds(a.rhs, reads);
+        for (const w of writes) checkWriteTarget(w, a.line);
+        for (const r of reads) checkIdentifier(r, a.line);
+      }
+
+      // Check procedural blocks
+      for (const p of allProcesses) {
+        const localScope = new Set<string>();
+        collectStmtLocalNames(p.body, localScope);
+        const reads = new Set<string>();
+        const writes = new Set<string>();
+        collectStmtDeps(p.body, reads, writes);
+        if (Array.isArray(p.sensitivity)) {
+          for (const s of p.sensitivity) reads.add(s.signal);
+        }
+        for (const w of writes) checkWriteTarget(w, p.line, localScope);
+        for (const r of reads) checkIdentifier(r, p.line, localScope);
+      }
+
+      // Check submodule port connections
+      for (const childAst of allInstances) {
+        for (const conn of childAst.portConns) {
+          const ids = new Set<string>();
+          collectExprIds(conn.expr, ids);
+          for (const id of ids) checkIdentifier(id, childAst.line);
+        }
+      }
     }
 
     // Extract FSMs in this module instance

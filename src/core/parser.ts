@@ -1,3 +1,4 @@
+import { findClosestMatch } from './diagnostics';
 import { parseTimescaleUnitNs } from './simConfig';
 import type {
   AssignAst,
@@ -35,7 +36,18 @@ interface Token {
   type: 'id' | 'sys' | 'num' | 'real' | 'str' | 'op' | 'eof';
   value: string;
   line: number;
+  col: number;
+  length: number;
   file: string;
+  timescale?: string;
+  timeUnitNs?: number;
+}
+
+interface PreprocessChunk {
+  text: string;
+  file: string;
+  /** 1-based original line number of the first line in `text` */
+  startLine: number;
   timescale?: string;
   timeUnitNs?: number;
 }
@@ -155,41 +167,94 @@ function expandMacrosInLine(line: string, defines: Map<string, MacroDef>): strin
   return cur;
 }
 
-function stripCommentsPreserveLines(src: string): string {
+function stripCommentsPreserveLines(
+  src: string,
+  fileName: string,
+  diagnostics: Diagnostic[],
+): string {
   let out = '';
   let i = 0;
+  let line = 1;
+  let col = 1;
   while (i < src.length) {
     const ch = src[i];
     const next = src[i + 1];
+    if (ch === '\n') {
+      out += ch;
+      i++;
+      line++;
+      col = 1;
+      continue;
+    }
     if (ch === '"') {
       out += ch;
       i++;
-      while (i < src.length && src[i] !== '"') {
+      col++;
+      while (i < src.length && src[i] !== '"' && src[i] !== '\n') {
         if (src[i] === '\\' && i + 1 < src.length) {
           out += src[i] + src[i + 1];
           i += 2;
+          col += 2;
         } else {
           out += src[i];
           i++;
+          col++;
         }
       }
-      if (i < src.length) {
+      if (i < src.length && src[i] === '"') {
         out += '"';
         i++;
+        col++;
       }
     } else if (ch === '/' && next === '/') {
       i += 2;
-      while (i < src.length && src[i] !== '\n') i++;
+      col += 2;
+      while (i < src.length && src[i] !== '\n') {
+        i++;
+        col++;
+      }
     } else if (ch === '/' && next === '*') {
+      const openLine = line;
+      const openCol = col;
+      out += '  ';
       i += 2;
-      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
-        if (src[i] === '\n') out += '\n';
+      col += 2;
+      let closed = false;
+      while (i < src.length) {
+        if (src[i] === '*' && src[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          col += 2;
+          closed = true;
+          break;
+        }
+        if (src[i] === '\n') {
+          out += '\n';
+          line++;
+          col = 1;
+        } else {
+          out += ' ';
+          col++;
+        }
         i++;
       }
-      i += 2;
+      if (!closed) {
+        diagnostics.push({
+          severity: 'error',
+          code: 'E0002',
+          file: fileName,
+          line: openLine,
+          column: openCol,
+          length: 2,
+          caretLabel: "閉じられていないブロックコメント '/*'",
+          message: "ブロックコメント '/*' が閉じられていません。",
+          help: "コメントの末尾に '*/' を追加してください。",
+        });
+      }
     } else {
       out += ch;
       i++;
+      col++;
     }
   }
   return out;
@@ -214,20 +279,23 @@ function preprocessSingleFile(
   diagnostics: Diagnostic[],
   includeStack: Set<string>,
   activeTimescale: { timescale?: string; timeUnitNs?: number },
-): { text: string; file: string; timescale?: string; timeUnitNs?: number }[] {
+): PreprocessChunk[] {
   if (includeStack.has(file.name)) {
     diagnostics.push({
       severity: 'error',
+      code: 'E0006',
       file: file.name,
       message: `循環 \`include が検出されました: ${file.name}`,
+      help: 'インクルードの循環参照を解消してください。',
     });
     return [];
   }
   includeStack.add(file.name);
-  const cleaned = stripCommentsPreserveLines(file.content);
+  const cleaned = stripCommentsPreserveLines(file.content, file.name, diagnostics);
   const lines = cleaned.split(/\r?\n/);
-  const chunks: { text: string; file: string; timescale?: string; timeUnitNs?: number }[] = [];
+  const chunks: PreprocessChunk[] = [];
   let buf: string[] = [];
+  let chunkStartLine = 1;
   let chunkTimescale = activeTimescale.timescale;
   let chunkTimeUnitNs = activeTimescale.timeUnitNs;
   const condStack: { active: boolean; matched: boolean; parentActive: boolean }[] = [];
@@ -303,11 +371,13 @@ function preprocessSingleFile(
           chunks.push({
             text: buf.join('\n'),
             file: file.name,
+            startLine: chunkStartLine,
             timescale: chunkTimescale,
             timeUnitNs: chunkTimeUnitNs,
           });
           buf = [];
         }
+        chunkStartLine = lineIdx + 1;
         activeTimescale.timescale = parsedTs.timescale;
         activeTimescale.timeUnitNs = parsedTs.timeUnitNs;
         chunkTimescale = parsedTs.timescale;
@@ -359,11 +429,13 @@ function preprocessSingleFile(
         chunks.push({
           text: buf.join('\n'),
           file: file.name,
+          startLine: chunkStartLine,
           timescale: chunkTimescale,
           timeUnitNs: chunkTimeUnitNs,
         });
         buf = [];
       }
+      chunkStartLine = lineIdx + 2;
       const incName = incMatch[1];
       const incFile = fileByName.get(incName);
       if (!incFile) {
@@ -398,6 +470,7 @@ function preprocessSingleFile(
     chunks.push({
       text: buf.join('\n'),
       file: file.name,
+      startLine: chunkStartLine,
       timescale: chunkTimescale,
       timeUnitNs: chunkTimeUnitNs,
     });
@@ -432,46 +505,130 @@ const TWO_CHAR_OPS = new Set([
   '->',
 ]);
 
-function tokenize(
-  chunks: { text: string; file: string; timescale?: string; timeUnitNs?: number }[],
-): Token[] {
+function validateSizedLiteral(
+  raw: string,
+  file: string,
+  line: number,
+  col: number,
+  diagnostics: Diagnostic[],
+): void {
+  const m = raw.match(/^\d*'[sS]?([bBoOdDhH])([0-9a-fA-FxXzZ?_]+)$/);
+  if (!m) return;
+  const base = m[1].toLowerCase();
+  const digits = m[2].replaceAll('_', '');
+  if (base === 'b' && /[^01xXzZ?]/.test(digits)) {
+    diagnostics.push({
+      severity: 'error',
+      code: 'E0004',
+      file,
+      line,
+      column: col,
+      length: raw.length,
+      caretLabel: '2進リテラルに不正な桁があります',
+      message: `2進リテラル '${raw}' に '0', '1', 'x', 'z' 以外の文字が含まれています。`,
+      help: "2進リテラル ('b) には 0, 1, x, z, ? のみ使用できます。10進なら 'd、16進なら 'h を使用してください。",
+    });
+  } else if (base === 'o' && /[^0-7xXzZ?]/.test(digits)) {
+    diagnostics.push({
+      severity: 'error',
+      code: 'E0004',
+      file,
+      line,
+      column: col,
+      length: raw.length,
+      caretLabel: '8進リテラルに不正な桁があります',
+      message: `8進リテラル '${raw}' に 0〜7 以外の文字が含まれています。`,
+      help: "8進リテラル ('o) には 0〜7, x, z のみ使用できます。",
+    });
+  } else if (base === 'd' && /[^0-9xXzZ?]/.test(digits)) {
+    diagnostics.push({
+      severity: 'error',
+      code: 'E0004',
+      file,
+      line,
+      column: col,
+      length: raw.length,
+      caretLabel: '10進リテラルに不正な桁があります',
+      message: `10進リテラル '${raw}' に数字以外の文字が含まれています。`,
+      help: "16進数を書く場合は 'd ではなく 'h を使用してください。",
+    });
+  }
+}
+
+function tokenize(chunks: PreprocessChunk[], diagnostics: Diagnostic[]): Token[] {
   const tokens: Token[] = [];
 
   for (const chunk of chunks) {
     const s = chunk.text;
     const startIdx = tokens.length;
     let i = 0;
-    let line = 1;
+    let line = chunk.startLine;
+    let col = 1;
     while (i < s.length) {
       const ch = s[i];
       if (ch === '\n') {
         line++;
+        col = 1;
         i++;
         continue;
       }
       if (/\s/.test(ch)) {
         i++;
+        col++;
         continue;
       }
       // String literal
       if (ch === '"') {
+        const startLine = line;
+        const startCol = col;
         let val = '';
         i++;
-        while (i < s.length && s[i] !== '"') {
-          if (s[i] === '\\' && i + 1 < s.length) {
+        col++;
+        let closed = false;
+        while (i < s.length) {
+          if (s[i] === '"') {
+            i++;
+            col++;
+            closed = true;
+            break;
+          }
+          if (s[i] === '\n') {
+            break;
+          }
+          if (s[i] === '\\' && i + 1 < s.length && s[i + 1] !== '\n') {
             const esc = s[i + 1];
             if (esc === 'n') val += '\n';
             else if (esc === 't') val += '\t';
             else val += esc;
             i += 2;
+            col += 2;
           } else {
-            if (s[i] === '\n') line++;
             val += s[i];
             i++;
+            col++;
           }
         }
-        if (i < s.length && s[i] === '"') i++;
-        tokens.push({ type: 'str', value: val, line, file: chunk.file });
+        if (!closed) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'E0003',
+            file: chunk.file,
+            line: startLine,
+            column: startCol,
+            length: Math.max(1, col - startCol),
+            caretLabel: '閉じられていない文字列リテラル',
+            message: '文字列リテラルが閉じられていません。',
+            help: "文字列の末尾に '\"' を追加してください。",
+          });
+        }
+        tokens.push({
+          type: 'str',
+          value: val,
+          line: startLine,
+          col: startCol,
+          length: Math.max(1, col - startCol),
+          file: chunk.file,
+        });
         continue;
       }
 
@@ -487,9 +644,12 @@ function tokenize(
             type: 'real',
             value: realMatch[0].replaceAll('_', ''),
             line,
+            col,
+            length: realMatch[0].length,
             file: chunk.file,
           });
           i += realMatch[0].length;
+          col += realMatch[0].length;
           continue;
         }
         const litMatch =
@@ -497,8 +657,17 @@ function tokenize(
           rest.match(/^'[01xzXZ?]/) ||
           rest.match(/^\d[\d_]*/);
         if (litMatch) {
-          tokens.push({ type: 'num', value: litMatch[0], line, file: chunk.file });
+          validateSizedLiteral(litMatch[0], chunk.file, line, col, diagnostics);
+          tokens.push({
+            type: 'num',
+            value: litMatch[0],
+            line,
+            col,
+            length: litMatch[0].length,
+            file: chunk.file,
+          });
           i += litMatch[0].length;
+          col += litMatch[0].length;
           continue;
         }
       }
@@ -507,8 +676,16 @@ function tokenize(
       if (ch === '$') {
         const m = s.slice(i).match(/^\$[A-Za-z_]\w*/);
         if (m) {
-          tokens.push({ type: 'sys', value: m[0], line, file: chunk.file });
+          tokens.push({
+            type: 'sys',
+            value: m[0],
+            line,
+            col,
+            length: m[0].length,
+            file: chunk.file,
+          });
           i += m[0].length;
+          col += m[0].length;
           continue;
         }
       }
@@ -517,8 +694,16 @@ function tokenize(
       if (/[A-Za-z_]/.test(ch)) {
         const m = s.slice(i).match(/^[A-Za-z_]\w*/);
         if (m) {
-          tokens.push({ type: 'id', value: m[0], line, file: chunk.file });
+          tokens.push({
+            type: 'id',
+            value: m[0],
+            line,
+            col,
+            length: m[0].length,
+            file: chunk.file,
+          });
           i += m[0].length;
+          col += m[0].length;
           continue;
         }
       }
@@ -526,18 +711,21 @@ function tokenize(
       // Operators
       const three = s.slice(i, i + 3);
       if (THREE_CHAR_OPS.has(three)) {
-        tokens.push({ type: 'op', value: three, line, file: chunk.file });
+        tokens.push({ type: 'op', value: three, line, col, length: 3, file: chunk.file });
         i += 3;
+        col += 3;
         continue;
       }
       const two = s.slice(i, i + 2);
       if (TWO_CHAR_OPS.has(two)) {
-        tokens.push({ type: 'op', value: two, line, file: chunk.file });
+        tokens.push({ type: 'op', value: two, line, col, length: 2, file: chunk.file });
         i += 2;
+        col += 2;
         continue;
       }
-      tokens.push({ type: 'op', value: ch, line, file: chunk.file });
+      tokens.push({ type: 'op', value: ch, line, col, length: 1, file: chunk.file });
       i++;
+      col++;
     }
     if (chunk.timescale || chunk.timeUnitNs !== undefined) {
       for (let ti = startIdx; ti < tokens.length; ti++) {
@@ -547,7 +735,15 @@ function tokenize(
     }
   }
 
-  tokens.push({ type: 'eof', value: '', line: 0, file: '' });
+  const lastTok = tokens[tokens.length - 1];
+  tokens.push({
+    type: 'eof',
+    value: '',
+    line: lastTok?.line ?? 1,
+    col: lastTok ? lastTok.col + lastTok.length : 1,
+    length: 1,
+    file: lastTok?.file ?? '',
+  });
   return tokens;
 }
 
@@ -583,14 +779,56 @@ class SvParser {
     return false;
   }
 
+  private prevToken(): Token | null {
+    return this.pos > 0 ? this.tokens[this.pos - 1] : null;
+  }
+
   private expect(val: string, context?: string): boolean {
     if (this.match(val)) return true;
     const tok = this.peek();
+    const prev = this.prevToken();
+
+    // Rust-style missing semicolon: point right after the previous token on the line missing ';'
+    if (val === ';' && prev && prev.type !== 'eof') {
+      this.diagnostics.push({
+        severity: 'error',
+        code: 'E0001',
+        file: prev.file,
+        line: prev.line,
+        column: prev.col + prev.length,
+        length: 1,
+        caretLabel: "';' がありません",
+        message: `${context ? `${context}: ` : ''}文の末尾に ';' が必要です（次のトークン '${tok.value || 'EOF'}'）。`,
+        help: "この行の末尾に ';' を追加してください。",
+      });
+      return false;
+    }
+
+    const closingHelpMap: Record<string, string> = {
+      endmodule: "モジュール定義の末尾に 'endmodule' を追加して閉じてください。",
+      endpackage: "パッケージ定義の末尾に 'endpackage' を追加して閉じてください。",
+      endinterface: "インターフェース定義の末尾に 'endinterface' を追加して閉じてください。",
+      end: "'begin' に対応する 'end' を追加してブロックを閉じてください。",
+      endcase: "'case' 文の末尾に 'endcase' を追加してください。",
+      endfunction: "'function' の末尾に 'endfunction' を追加してください。",
+      endtask: "'task' の末尾に 'endtask' を追加してください。",
+      endgenerate: "'generate' の末尾に 'endgenerate' を追加してください。",
+      ')': "対応する ')' で括弧を閉じてください。",
+      ']': "対応する ']' でビット幅・配列添字を閉じてください。",
+      '}': "対応する '}' で連結・リストを閉じてください。",
+    };
+
+    const isCloser = val in closingHelpMap;
     this.diagnostics.push({
       severity: 'error',
-      file: tok.file,
-      line: tok.line,
+      code: isCloser ? 'E0005' : 'E0001',
+      file: tok.file || prev?.file,
+      line: tok.line || prev?.line,
+      column: tok.col || (prev ? prev.col + prev.length : 1),
+      length: Math.max(1, tok.length || 1),
+      caretLabel: `'${val}' が必要です`,
       message: `${context ? `${context}: ` : ''}'${val}' が必要ですが '${tok.value || 'EOF'}' が見つかりました。`,
+      help: closingHelpMap[val],
     });
     return false;
   }
@@ -601,6 +839,7 @@ class SvParser {
     const globalTypedefs: Record<string, TypedefAst> = {};
     const modules: Record<string, ModuleAst> = {};
     const moduleOrder: string[] = [];
+    const TOP_KEYWORDS = ['module', 'package', 'interface', 'typedef', 'import'];
 
     while (this.peek().type !== 'eof') {
       const tok = this.peek();
@@ -622,13 +861,56 @@ class SvParser {
       } else if (tok.value === 'module') {
         const mod = this.parseModule();
         if (mod) {
-          modules[mod.name] = mod;
-          if (!moduleOrder.includes(mod.name)) moduleOrder.push(mod.name);
+          const existing = modules[mod.name];
+          if (existing) {
+            // Same file + line means the module was included via `include AND present in project files
+            if (existing.file !== mod.file || existing.line !== mod.line) {
+              this.diagnostics.push({
+                severity: 'error',
+                code: 'E0101',
+                file: mod.file,
+                line: mod.line,
+                column: 1,
+                length: mod.name.length,
+                caretLabel: 'モジュール名が重複しています',
+                message: `モジュール '${mod.name}' はすでに定義されています。`,
+                help: '重複したモジュール名を変更するか、不要な定義を削除してください。',
+              });
+            }
+          } else {
+            modules[mod.name] = mod;
+            moduleOrder.push(mod.name);
+          }
         }
       } else if (tok.value === 'import') {
         this.skipUntil(';');
-      } else {
+      } else if (tok.value === ';') {
         this.next();
+      } else {
+        const suggestion = tok.type === 'id' ? findClosestMatch(tok.value, TOP_KEYWORDS) : null;
+        this.diagnostics.push({
+          severity: 'error',
+          code: 'E0010',
+          file: tok.file,
+          line: tok.line,
+          column: tok.col,
+          length: tok.length,
+          caretLabel: 'モジュール／パッケージ外の不正なトークン',
+          message: `トップレベルで予期しないトークン '${tok.value}' が見つかりました。`,
+          help: suggestion
+            ? `もしかして '${suggestion}' の入力ミスですか？`
+            : "トップレベルには 'module', 'package', 'interface', 'typedef', 'import' のみ記述できます。",
+        });
+        this.next();
+        // Resync until the next top-level keyword or semicolon so we don't spam errors
+        while (
+          this.peek().type !== 'eof' &&
+          !TOP_KEYWORDS.includes(this.peek().value) &&
+          this.peek().value !== ';'
+        ) {
+          this.next();
+        }
+        this.match(';');
       }
     }
 
@@ -1165,14 +1447,33 @@ class SvParser {
         const inst = this.parseInstantiation();
         if (inst) instances.push(inst);
       } else if (tok.type === 'id' && this.peek(1).type === 'id') {
-        // Fallback: unknown typedef used as variable decl (e.g. from forward package)
+        // Fallback: unknown typedef used as variable decl (validated in elaborator!)
         decls.push(...this.parseVarDecls());
       } else {
+        this.diagnostics.push({
+          severity: 'error',
+          code: 'E0011',
+          file: tok.file,
+          line: tok.line,
+          column: tok.col,
+          length: tok.length,
+          caretLabel: 'モジュール内で解釈できない構文',
+          message: `モジュール '${name}' 内で予期しないトークン '${tok.value}' が見つかりました。`,
+          help: '宣言・assign・always / initial ブロック・インスタンス化などの有効な文を記述してください。',
+        });
         this.next();
+        while (
+          this.peek().type !== 'eof' &&
+          this.peek().value !== ';' &&
+          this.peek().value !== 'endmodule'
+        ) {
+          this.next();
+        }
+        this.match(';');
       }
     }
 
-    this.match('endmodule');
+    this.expect('endmodule', `module ${name}`);
     if (this.match(':')) this.next();
 
     if (timeUnitStr) {
@@ -1181,6 +1482,8 @@ class SvParser {
 
     return {
       name,
+      file: modStartTok.file,
+      line: modStartTok.line,
       imports,
       params,
       ports,
@@ -1579,7 +1882,8 @@ class SvParser {
   }
 
   private parseVarDecls(): DeclAst[] {
-    const first = this.next().value;
+    const firstTok = this.next();
+    const first = firstTok.value;
     let kind: DeclAst['kind'] = 'logic';
     let typeName: string | undefined;
     let signed = false;
@@ -1609,7 +1913,8 @@ class SvParser {
 
     const decls: DeclAst[] = [];
     while (this.peek().type !== 'eof' && this.peek().value !== ';') {
-      const name = this.next().value;
+      const nameTok = this.next();
+      const name = nameTok.value;
       const arrayRanges: RangeAst[] = [];
       while (this.peek().value === '[') {
         arrayRanges.push(this.parseRange());
@@ -1623,6 +1928,7 @@ class SvParser {
         kind,
         typeName,
         signed,
+        line: nameTok.line || firstTok.line,
         range,
         packedRanges: packedRanges.length > 0 ? packedRanges : undefined,
         arrayRange: arrayRanges[0],
@@ -1756,11 +2062,13 @@ class SvParser {
         name = this.next().value;
       }
       const stmts: StmtAst[] = [];
+      const localNames: string[] = [];
       while (this.peek().type !== 'eof' && this.peek().value !== 'end') {
-        // Ignore inline local declarations inside begin..end or convert initializers to assignments
+        // Track inline local declarations inside begin..end and convert initializers to assignments
         if (PRIMITIVE_TYPES.has(this.peek().value) || this.knownTypedefs.has(this.peek().value)) {
           const localDecls = this.parseVarDecls();
           for (const d of localDecls) {
+            localNames.push(d.name);
             if (d.initExpr) {
               stmts.push({
                 kind: 'assign',
@@ -1776,7 +2084,12 @@ class SvParser {
       }
       this.expect('end', 'begin..end');
       if (this.match(':')) this.next();
-      return { kind: 'block', name, stmts };
+      return {
+        kind: 'block',
+        name,
+        stmts,
+        localNames: localNames.length > 0 ? localNames : undefined,
+      };
     }
 
     if (tok.value === '#') {
@@ -2027,8 +2340,22 @@ class SvParser {
       const rhs = this.parseExpr();
       return { kind: 'assign', blocking, lhs, rhs, delay };
     }
-    // Unexpected token recovery
-    this.next();
+    // Unexpected token recovery: emit an explicit syntax error instead of silently swallowing
+    const badTok = this.peek();
+    this.diagnostics.push({
+      severity: 'error',
+      code: 'E0012',
+      file: badTok.file,
+      line: badTok.line,
+      column: badTok.col,
+      length: Math.max(1, badTok.length),
+      caretLabel: "代入演算子 ('=' / '<=') が必要です",
+      message: `代入文で '=' または '<=' が必要ですが '${badTok.value || 'EOF'}' が見つかりました。`,
+      help: "信号への代入には '=' (ブロッキング) または '<=' (ノンブロッキング) を使用してください。",
+    });
+    while (this.peek().type !== 'eof' && this.peek().value !== ';' && this.peek().value !== 'end') {
+      this.next();
+    }
     return { kind: 'empty' };
   }
 
@@ -2434,7 +2761,7 @@ export function parseHdlProject(files: HdlSourceFile[]): ParsedDesign {
     fileByName.set(f.name, f);
   }
   const defines = new Map<string, MacroDef>();
-  const allChunks: { text: string; file: string; timescale?: string; timeUnitNs?: number }[] = [];
+  const allChunks: PreprocessChunk[] = [];
   const activeTimescale: { timescale?: string; timeUnitNs?: number } = {};
   let firstTimescale: string | undefined;
   let firstTimeUnitNs: number | undefined;
@@ -2469,7 +2796,7 @@ export function parseHdlProject(files: HdlSourceFile[]): ParsedDesign {
     allChunks.push(...fileChunks);
   }
 
-  const tokens = tokenize(allChunks);
+  const tokens = tokenize(allChunks, diagnostics);
   const parser = new SvParser(tokens, diagnostics);
   const design = parser.parseDesign();
   if (firstTimescale) {

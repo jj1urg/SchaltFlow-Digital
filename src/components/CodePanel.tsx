@@ -19,6 +19,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { formatRustDiagnostic } from '../core/diagnostics';
 import {
   copyCurrentLine,
   cutCurrentLine,
@@ -257,6 +258,7 @@ const VirtualizedTextView: React.FC<VirtualizedTextViewProps> = ({
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(measure);
       ro.observe(el);
+
       return () => ro.disconnect();
     }
     return undefined;
@@ -343,6 +345,7 @@ const VirtualizedTextView: React.FC<VirtualizedTextViewProps> = ({
           <div style={{ transform: `translateY(${win.topSpacerPx}px)` }}>
             {visibleLines.map((line, i) => {
               const ln = win.startLine + i + 1;
+
               return (
                 <div key={ln} className="virtual-viewer-row">
                   <span className="virtual-viewer-ln">{ln}</span>
@@ -409,6 +412,8 @@ export const CodePanel: React.FC<CodePanelProps> = ({
   onRunSim,
 }) => {
   const uploadRef = useRef<HTMLInputElement>(null);
+  const editorWrapRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [showTree, setShowTree] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
@@ -827,6 +832,36 @@ export const CodePanel: React.FC<CodePanelProps> = ({
     if (e.currentTarget.scrollLeft !== 0) e.currentTarget.scrollLeft = 0;
   };
 
+  const jumpToDiagnostic = (diag: Diagnostic) => {
+    const targetFile = diag.file ? files.find((f) => f.name === diag.file) : activeFile;
+    if (targetFile && targetFile.id !== activeFile?.id) {
+      selectProjectFile(targetFile.id);
+    }
+    if (!diag.line || !targetFile) return;
+    const lineIdx = Math.max(0, diag.line - 1);
+    const colIdx = Math.max(0, (diag.column ?? 1) - 1);
+    window.requestAnimationFrame(() => {
+      const wrap = editorWrapRef.current;
+      if (wrap) {
+        wrap.scrollTop = Math.max(0, lineIdx * 20 - 60);
+      }
+      const ta = textareaRef.current;
+      if (ta) {
+        const lines = targetFile.content.split('\n');
+        let offset = 0;
+        for (let i = 0; i < Math.min(lineIdx, lines.length); i++) {
+          offset += lines[i].length + 1;
+        }
+        const targetOffset = Math.min(
+          targetFile.content.length,
+          offset + Math.min(colIdx, lines[lineIdx]?.length ?? 0),
+        );
+        ta.focus();
+        ta.setSelectionRange(targetOffset, targetOffset);
+      }
+    });
+  };
+
   return (
     <section className="code-panel" aria-label="HDL ソースコードエディタ">
       <div className="code-panel-head">
@@ -922,6 +957,7 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                   ? 'drop-before'
                   : 'drop-after'
                 : '';
+
             return (
               <div
                 key={f.id}
@@ -1066,6 +1102,7 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                       onRenamePackage(pkg, trimmed);
                     }
                   };
+
                   return (
                     <div
                       key={`${pkg.kind}:${pkg.name}`}
@@ -1150,6 +1187,7 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                       onRenameFile(df.fileId, trimmed);
                     }
                   };
+
                   return (
                     <div
                       key={df.fileId}
@@ -1225,6 +1263,7 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                 <div className="code-tree-heading">出力ファイル</div>
                 {outputFiles.map((of) => {
                   const isActive = activeOutputFile?.name === of.name;
+
                   return (
                     <div
                       key={of.name}
@@ -1355,11 +1394,12 @@ export const CodePanel: React.FC<CodePanelProps> = ({
             onDownload={() => downloadTextFile(activeFile.name, activeFile.content)}
           />
         ) : (
-          <div className="code-editor-wrap">
+          <div ref={editorWrapRef} className="code-editor-wrap">
             <div className="code-editor-inner">
               <div className="code-gutter" aria-hidden="true">
                 {highlightedLines.map((_, idx) => {
                   const ln = idx + 1;
+
                   return (
                     <div
                       key={ln}
@@ -1377,6 +1417,7 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                 <pre className="code-highlight-layer" aria-hidden="true">
                   {highlightedLines.map((nodes, idx) => {
                     const ln = idx + 1;
+
                     return (
                       <div key={ln} className={`code-hl-line ${errorLines.has(ln) ? 'error' : ''}`}>
                         {nodes}
@@ -1385,6 +1426,7 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                   })}
                 </pre>
                 <textarea
+                  ref={textareaRef}
                   className="code-textarea"
                   value={activeFile?.content ?? ''}
                   wrap="off"
@@ -1412,18 +1454,74 @@ export const CodePanel: React.FC<CodePanelProps> = ({
         )}
       </div>
 
-      {/* Diagnostics Strip */}
+      {/* Rust-style Diagnostics Strip */}
       {diagnostics.length > 0 && (
         <div className="code-diag-strip">
-          {diagnostics.slice(0, 4).map((d, i) => (
-            <div key={i} className={`diag-item ${d.severity}`}>
-              {d.severity === 'error' ? <AlertCircle size={13} /> : <AlertTriangle size={13} />}
-              <span>
-                {d.file ? `${d.file}${d.line ? `:${d.line}` : ''} — ` : ''}
-                {d.message}
-              </span>
+          {diagnostics.slice(0, 8).map((d, i) => {
+            const rust = formatRustDiagnostic(d, files);
+            const gutterW = rust.lineNumber ? String(rust.lineNumber).length : 1;
+            const padGutter = ' '.repeat(gutterW);
+            const lineNumStr = rust.lineNumber
+              ? String(rust.lineNumber).padStart(gutterW, ' ')
+              : '';
+            return (
+              <div
+                key={i}
+                className={`diag-card ${d.severity}`}
+                onClick={() => jumpToDiagnostic(d)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    jumpToDiagnostic(d);
+                  }
+                }}
+                title="クリックで該当箇所へジャンプ"
+              >
+                <div className="diag-card-head">
+                  {d.severity === 'error' ? <AlertCircle size={13} /> : <AlertTriangle size={13} />}
+                  <span className={`diag-code ${d.severity}`}>
+                    {d.severity === 'error'
+                      ? 'error'
+                      : d.severity === 'warning'
+                        ? 'warning'
+                        : 'note'}
+                    {d.code ? `[${d.code}]` : ''}
+                  </span>
+                  <span className="diag-msg">{d.message}</span>
+                </div>
+                {rust.location && (
+                  <div className="diag-loc">
+                    <span className="diag-arrow">--&gt;</span> {rust.location}
+                  </div>
+                )}
+                {rust.lineText !== null && rust.lineNumber !== null && (
+                  <pre className="diag-snippet">
+                    <span className="diag-snip-gutter">{`${lineNumStr} | `}</span>
+                    <span className="diag-snip-code">{rust.lineText}</span>
+                    {'\n'}
+                    <span className="diag-snip-gutter">{`${padGutter} | `}</span>
+                    <span>{' '.repeat(rust.caretPadding)}</span>
+                    <span className={`diag-snip-caret ${d.severity}`}>
+                      {'^'.repeat(rust.caretLength)}
+                      {rust.caretLabel ? ` ${rust.caretLabel}` : ''}
+                    </span>
+                  </pre>
+                )}
+                {rust.help && (
+                  <div className="diag-help">
+                    <span className="diag-help-tag">= help:</span> {rust.help}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {diagnostics.length > 8 && (
+            <div className="diag-more">
+              他 {diagnostics.length - 8} 件の診断メッセージがあります
             </div>
-          ))}
+          )}
         </div>
       )}
     </section>
